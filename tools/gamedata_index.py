@@ -16,10 +16,12 @@ contain element values, entry names or payload bytes, so the CSV/JSON can be rev
 game data. Non-XML payloads follow the 64 KiB block rule; a file whose inflated size is an exact multiple of
 64 KiB can merge with the next stream. XML documents close on their root element, so their grouping is exact.
 The tool is standard library only and never writes outside the requested output files.
+Usage: `python -I tools/gamedata_index.py --help` lists the options.
 """
 from __future__ import annotations
 
 import argparse
+import codecs
 import csv
 import json
 import mmap
@@ -31,15 +33,24 @@ import tempfile
 import zlib
 from collections import defaultdict
 
+# -I keeps the script directory off sys.path, so add it explicitly before importing the sibling module.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from report_paths import same_report_path  # noqa: E402
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CARVER = os.path.join(ROOT, "rpf9_carve.py")
 BOM = b"\xef\xbb\xbf"
 XML_DECL = re.compile(rb"<\?xml[^>]*\?>")
-XML_OPEN = re.compile(rb"<([A-Za-z_][\w.:-]*)")
+# Require a name delimiter so an unsupported character cannot turn a longer root into an ASCII prefix.
+XML_OPEN = re.compile(rb"<([A-Za-z_][\w.:-]*)(?=[ \t\r\n/>])")
 XML_CLOSE_TAIL = re.compile(rb"</([A-Za-z_][\w.:-]*)>\s*$")
 # Tag-like text inside these cannot open or close an element.
 XML_NON_TAG = re.compile(rb"<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>", re.S)
-MAGIC = {b"MHIU": "MHIU", b"PAMH": "PAMH", b"SPS1Z": "SPS1Z", b"RBF0": "RBF0", b"PSIN": "PSIN"}
+MAGIC = {b"MHIU": "MHIU", b"PAMH": "PAMH", b"SPS1": "SPS1", b"RBF0": "RBF0", b"PSIN": "PSIN"}
+# A resource whose page directory starts the stream carries "0DRP" at +16 (docs/animation.md, "0DRP page marker").
+# Its first 4 KiB can be over 95% printable, so without this check such a stream reads as text, and as XML when it
+# holds a "<": data.rpf has 337 of them and no XML at all (docs/gamedata.md, "Relationship to data.rpf").
+PAGE_MARKER, PAGE_MARKER_AT = b"0DRP", 16
 
 
 def printable(data: bytes) -> float:
@@ -48,6 +59,27 @@ def printable(data: bytes) -> float:
         return 0.0
     good = sum(1 for c in sample if c in (9, 10, 13) or 32 <= c < 127)
     return good / len(sample)
+
+
+def _utf8_text(data: bytes) -> bool:
+    """True when the leading 4 KiB decodes as printable UTF-8 text (tolerating a split multibyte boundary)."""
+    sample = data[:4096]
+    if not sample or b"\x00" in sample:
+        return False
+    start = 0
+    while start < min(3, len(sample)) and 0x80 <= sample[start] <= 0xBF:
+        start += 1
+    sample = sample[start:]
+    if not sample:
+        return False
+    try:
+        text = codecs.getincrementaldecoder("utf-8")("strict").decode(sample, final=False)
+    except UnicodeDecodeError:
+        return False
+    if not text:
+        return False
+    good = sum(1 for ch in text if ch in "\t\r\n" or (ord(ch) >= 0x20 and ord(ch) != 0x7F and ch.isprintable()))
+    return good / len(text) >= 0.95
 
 
 def has_xml_decl(data: bytes) -> bool:
@@ -104,10 +136,17 @@ def xml_complete(root: str, data: bytes) -> bool:
     return bool(closes or self_closed)
 
 
+def _self_closing_root(root: str, data: bytes) -> bool:
+    text = data[3:] if data.startswith(BOM) else data
+    text = XML_NON_TAG.sub(b"", text).strip()
+    name = re.escape(root.encode("ascii", "replace"))
+    return bool(re.fullmatch(rb"<" + name + rb"(?=[\s/])(?:\"[^\"]*\"|'[^']*'|[^'\">])*/>", text))
+
+
 def standalone_xml(data: bytes) -> bool:
     """A complete document in one stream, with or without a declaration."""
     root = xml_root(data)
-    return bool(root) and tail_root(data) == root and xml_complete(root, data)
+    return bool(root) and xml_complete(root, data) and (tail_root(data) == root or _self_closing_root(root, data))
 
 
 def stream_kind(data: bytes, row: dict) -> str:
@@ -122,6 +161,8 @@ def stream_kind(data: bytes, row: dict) -> str:
     for magic in MAGIC:
         if data.startswith(magic):
             return "other"
+    if data[PAGE_MARKER_AT:PAGE_MARKER_AT + len(PAGE_MARKER)] == PAGE_MARKER:
+        return "other"
     if printable(data) > 0.95:
         return "text"
     return "binary"
@@ -131,7 +172,24 @@ def magic_name(data: bytes) -> str:
     for magic, name in MAGIC.items():
         if data.startswith(magic):
             return name
+    if data[PAGE_MARKER_AT:PAGE_MARKER_AT + len(PAGE_MARKER)] == PAGE_MARKER:
+        return PAGE_MARKER.decode()
     return ""
+
+
+CARVED_STREAM = re.compile(r"[0-9a-f]{12}\.(?:bin|bk2)")
+
+
+def carved_stream(address: str, directory: str):
+    """The carved stream a report at `address` would overwrite in `directory`, or None.
+
+    rpf9_carve.py writes one `<offset:012x>.bin` (or `.bk2`) per stream beside its index.json, so it is an input,
+    not a place for a report; guarding only index.json left `--json`/`--csv` free to replace a carved stream.
+    """
+    if not CARVED_STREAM.fullmatch(os.path.basename(address)):
+        return None
+    candidate = os.path.join(directory, os.path.basename(address))
+    return candidate if os.path.isfile(candidate) and same_report_path(address, candidate) else None
 
 
 class DirectorySource:
@@ -139,7 +197,7 @@ class DirectorySource:
 
     def __init__(self, directory: str):
         self.directory = directory
-        with open(os.path.join(directory, "index.json"), encoding="utf-8") as f:
+        with open(os.path.join(directory, "index.json"), encoding="utf-8-sig") as f:
             self.index = json.load(f)
         self.rows = sorted(self.index["files"], key=lambda r: r["off"])
 
@@ -170,7 +228,7 @@ class ArchiveSource:
                                capture_output=True, text=True, encoding="utf-8", errors="replace")
             if r.returncode != 0:
                 raise RuntimeError((r.stdout + r.stderr).strip() or "rpf9_carve.py failed")
-        with open(os.path.join(index_dir, "index.json"), encoding="utf-8") as f:
+        with open(os.path.join(index_dir, "index.json"), encoding="utf-8-sig") as f:
             self.index = json.load(f)
         self.rows = sorted(self.index["files"], key=lambda r: r["off"])
         self._fh = open(archive, "rb")
@@ -217,6 +275,8 @@ def build_rows(rows: list, source) -> list:
                 if nk in ("decl", "bink2", "rbf0", "psin", "other", "binary"):
                     break
                 blob += nxt
+                if not root:  # the opening name or its delimiter may span streams
+                    root = xml_root(blob)
                 group.append(j)
                 j += 1
             out.append(row_for("xml", rows, group, root=root, header=True,
@@ -228,7 +288,10 @@ def build_rows(rows: list, source) -> list:
             group = [i]
             detail = magic_name(data)
             j = i + 1
-            while j < n and rows[j - 1]["size"] == 65536:
+            # A resource's first stream may be any whole number of 64 KiB blocks (docs/page_directory.md: 128 and
+            # 192 KiB first streams continue in the next one). Only these headed kinds take that rule: a binary,
+            # text or XML run has no header proving a continuation, so it keeps the exact 64 KiB rule below.
+            while j < n and rows[j - 1]["size"] and rows[j - 1]["size"] % 65536 == 0:
                 nxt = source.read(rows[j])
                 nk = stream_kind(nxt, rows[j])
                 if nk in ("decl", "bink2", "rbf0", "psin", "other"):
@@ -242,21 +305,31 @@ def build_rows(rows: list, source) -> list:
 
         if kind in ("rbf0", "psin", "text", "binary"):
             group = [i]
+            chunks = [data] if kind == "text" and b"<" in data else None
+            start_root = xml_root(data) if chunks is not None else ""
             j = i + 1
-            while j < n and rows[j - 1]["size"] == 65536:
-                nxt = source.read(rows[j])
-                if standalone_xml(nxt):
-                    break
-                nk = stream_kind(nxt, rows[j])
-                if nk in ("decl", "bink2", "rbf0", "psin", "other"):
-                    break
-                group.append(j)
-                j += 1
-            if kind == "text" and b"<" in data and tail_root(b"".join(source.read(rows[x]) for x in group)):
-                root = tail_root(b"".join(source.read(rows[x]) for x in group))
-                out.append(row_for("xml", rows, group, root=root, header=False, complete=True))
-            elif kind == "text" and b"<" in data:
-                out.append(row_for("xml", rows, group, complete=False))
+            if not (chunks is not None and standalone_xml(data)):
+                while j < n and rows[j - 1]["size"] == 65536:
+                    nxt = source.read(rows[j])
+                    if standalone_xml(nxt):
+                        break
+                    nk = stream_kind(nxt, rows[j])
+                    if nk in ("decl", "bink2", "rbf0", "psin", "other") or (
+                        chunks is not None and nk == "binary" and not _utf8_text(nxt)
+                    ):
+                        break
+                    if chunks is not None:
+                        chunks.append(nxt)
+                        if not start_root:
+                            start_root = xml_root(b"".join(chunks))
+                    group.append(j)
+                    j += 1
+                    if chunks is not None and start_root and tail_root(nxt) == start_root and xml_complete(start_root, b"".join(chunks)):
+                        break
+            if chunks is not None:
+                blob = b"".join(chunks)
+                root = tail_root(blob) or (xml_root(blob) if standalone_xml(blob) else "")
+                out.append(row_for("xml", rows, group, root=root, header=False, complete=bool(root)))
             else:
                 out.append(row_for(kind, rows, group))
             i = j
@@ -329,11 +402,20 @@ def summarize(rows: list, source_summary: dict, target: str) -> dict:
     }
 
 
+def _make_parent(path: str) -> None:
+    """Create the folder an output path lives in: the scan is over by the time we write, so a missing
+    folder used to end the run in a FileNotFoundError and lose the result."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
 def write_csv(path: str, rows: list) -> None:
+    _make_parent(path)
     fields = ["offset", "offset_hex", "stored", "size", "type", "root", "detail", "chunks",
               "complete", "header"]
     with open(path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
+        w = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
 
@@ -345,10 +427,26 @@ def main() -> int:
     ap.add_argument("--csv", help="write one row per payload to this CSV")
     ap.add_argument("--json", help="write the summary and rows to this JSON")
     a = ap.parse_args()
+    if a.csv and a.json and same_report_path(a.csv, a.json):
+        ap.error("--csv and --json must use different paths")
 
     if not os.path.exists(a.target):
         print(f"ERROR: {a.target} does not exist", file=sys.stderr)
         return 2
+    protected = [a.target] if os.path.isfile(a.target) else [os.path.join(a.target, "index.json")]
+    if a.carve_dir:
+        protected.append(os.path.join(a.carve_dir, "index.json"))
+    for flag, path in (("--json", a.json), ("--csv", a.csv)):
+        if path:
+            if os.path.isdir(path):
+                ap.error(f"{flag} is a directory: {path}")
+            for input_path in protected:
+                if same_report_path(path, input_path):
+                    ap.error(f"{flag} would overwrite the input {input_path}")
+            for directory in (a.target, a.carve_dir):
+                stream = directory and os.path.isdir(directory) and carved_stream(path, directory)
+                if stream:
+                    ap.error(f"{flag} would overwrite the carved stream {stream}")
     source = None
     try:
         if os.path.isdir(a.target):
@@ -373,10 +471,19 @@ def main() -> int:
             source.close()
 
     if a.csv:
-        write_csv(a.csv, rows)
+        try:
+            write_csv(a.csv, rows)
+        except OSError as e:
+            print(f"ERROR: cannot write {a.csv}: {e.strerror or e}", file=sys.stderr)
+            return 2
     if a.json:
-        with open(a.json, "w", encoding="utf-8") as f:
-            json.dump({"summary": summary, "rows": rows}, f, indent=1)
+        try:
+            _make_parent(a.json)
+            with open(a.json, "w", encoding="utf-8", newline="\n") as f:
+                json.dump({"summary": summary, "rows": rows}, f, indent=1)
+        except OSError as e:
+            print(f"ERROR: cannot write {a.json}: {e.strerror or e}", file=sys.stderr)
+            return 2
 
     print(f'{summary["streams"]} streams, {summary["stored"]:,} stored, '
           f'{summary["inflated"]:,} inflated')
@@ -394,4 +501,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    try:  # a redirected stdout is strict ANSI code page under -I; write '?' for what it cannot encode
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     sys.exit(main())

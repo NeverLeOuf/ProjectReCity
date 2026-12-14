@@ -11,11 +11,16 @@ For every file it records the root element, element count, maximum depth, attrib
 ``platform:/`` references, and include-like structures. For every root it records the file count, category,
 element-name histogram, attribute histogram and reference targets. ``--check`` validates well-formedness and
 separates rootless fragments, tail-only documents and malformed documents.
+Well-formed documents use the parser's expanded root name (including its XML namespace), just as
+the element histogram does. A raw tag hint is only needed when recovering incomplete documents.
 
 Only schema names, element/attribute names and reference tokens are written. Element text, attribute values,
 ``type``/``content`` values and entry paths are not. For a carve directory a row is identified by offset; an
 individual file is identified by the basename that was passed. The output is a local work product: it must not
-be committed or attached to an issue. The test fixtures are synthetic and contain no game data.
+be committed or attached to an issue. Report paths are refused before the scan when they alias an input: a
+nested XML in directory mode, or a carve ``index.json`` or stream. The test fixtures are synthetic and contain
+no game data.
+Usage: `python -I tools/gamedata_xml.py --help` lists the options.
 """
 import argparse
 import csv
@@ -23,15 +28,18 @@ import io
 import json
 import os
 import re
+import stat
 import statistics
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
+from xml.parsers.expat import errors
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 import gamedata_index as gi  # noqa: E402
+from report_paths import same_report_path  # noqa: E402
 
 BOM = b"\xef\xbb\xbf"
 MACRO_REF = re.compile(r"\$\(([A-Za-z_][\w.-]*)\)")
@@ -128,6 +136,7 @@ def scan_xml(data: bytes) -> dict:
     report = {
         "root": "",
         "well_formed": False,
+        "mismatched_tag": False,
         "error": "",
         "element_count": 0,
         "max_depth": 0,
@@ -147,12 +156,19 @@ def scan_xml(data: bytes) -> dict:
         "content_values": set(),
     }
     depth = 0
+    ended = None
     try:
         parser = ET.iterparse(io.BytesIO(data), events=("start", "end", "comment"))
         for event, elem in parser:
             if event == "comment":
                 report["comments"] += 1
-            elif event == "start":
+                continue
+            # A closing tag can be read before its tail. The next start or end event finalizes it.
+            if ended is not None:
+                scan_refs(ended.tail, report)
+                ended.clear()
+                ended = None
+            if event == "start":
                 depth += 1
                 report["max_depth"] = max(report["max_depth"], depth)
                 if not report["root"]:
@@ -177,15 +193,34 @@ def scan_xml(data: bytes) -> dict:
                     report["xi_include"] += 1
             else:
                 scan_refs(elem.text, report)
-                scan_refs(elem.tail, report)
                 depth -= 1
-                elem.clear()
+                ended = elem
         report["well_formed"] = True
-    except ET.ParseError as exc:
-        # ET errors carry a line/column and a short reason, never the element content.
+    except (ET.ParseError, LookupError, ValueError) as exc:
+        # The parser also raises LookupError or ValueError for unsupported encoding declarations.
         report["error"] = str(exc)
+        report["mismatched_tag"] = (isinstance(exc, ET.ParseError)
+                                    and exc.code == errors.codes[errors.XML_ERROR_TAG_MISMATCH])
+        # The parser stops at the error, so the comments after it would go uncounted (a truncated or tail-only
+        # document): count them in the bytes instead, respecting the surrounding markup.
+        report["comments"] = raw_comment_count(data)
+    if ended is not None:
+        scan_refs(ended.tail, report)
     report["attributes"] = sorted(report["attrs"])
     return report
+
+
+COMMENT_MARKUP = re.compile(
+    rb"(?P<comment><!--).*?(?:-->|\Z)"
+    rb"|<!\[CDATA\[.*?(?:\]\]>|\Z)"
+    rb"|<\?.*?(?:\?>|\Z)",
+    re.S,
+)
+
+
+def raw_comment_count(data: bytes) -> int:
+    """Count comment starts in malformed XML, consuming comments, CDATA and PIs through their terminator or EOF."""
+    return sum(match.lastgroup == "comment" for match in COMMENT_MARKUP.finditer(data))
 
 
 def looks_truncated(data: bytes, root: str) -> bool:
@@ -205,13 +240,37 @@ def file_row(doc: dict, scan: dict) -> dict:
     header = doc.get("header")
     if header is None:
         header = gi.has_xml_decl(doc["data"])
-    if doc.get("from_carve"):
+    well_formed = scan["well_formed"]
+    if well_formed:
+        root = scan["root"]  # the parsed name includes its namespace; a recovery hint need not
+        tail_only = fragment = False
+    elif doc.get("from_carve"):
         tail_only = not header
         fragment = not root or not doc.get("complete", True)
+    elif scan["mismatched_tag"]:
+        # A cut inside a comment or CDATA changes the lexical meaning of the
+        # retained tags. Accept that explanation only if restoring the opener
+        # produces a complete document; a terminator alone is not evidence.
+        repaired_root = ""
+        data = doc["data"]
+        closing_root = gi.tail_root(data)
+        if not header and closing_root:
+            body = data[3:] if data.startswith(BOM) else data
+            for opener, terminator in ((b"<!--", b"-->"), (b"<![CDATA[", b"]]>")):
+                if terminator not in body:
+                    continue
+                try:
+                    ET.fromstring(b"<" + closing_root.encode("ascii") + b">" + opener + body)
+                except (ET.ParseError, LookupError, ValueError):
+                    continue
+                repaired_root = closing_root
+                break
+        root = repaired_root or gi.xml_root(data) or scan["root"]
+        tail_only, fragment = bool(repaired_root), False
     else:
-        tail_only = not scan["well_formed"] and looks_truncated(doc["data"], root)
+        tail_only = looks_truncated(doc["data"], root)
         fragment = not root
-    malformed = not scan["well_formed"] and not tail_only and not fragment
+    malformed = not well_formed and not tail_only and not fragment
     row = {
         "source": doc.get("name", ""),
         "offset": doc.get("offset"),
@@ -221,8 +280,8 @@ def file_row(doc: dict, scan: dict) -> dict:
         "root": root,
         "category": category_for(root) if root else UNCATALOGUED,
         "header": bool(header),
-        "complete": doc.get("complete", scan["well_formed"]),
-        "well_formed": scan["well_formed"],
+        "complete": well_formed or doc.get("complete", False),
+        "well_formed": well_formed,
         "fragment": fragment,
         "tail_only": tail_only and not fragment,
         "truncated": tail_only and not fragment and not scan["well_formed"],
@@ -416,10 +475,86 @@ def carve_documents(directory: str):
 
 
 def xml_files(directory: str):
-    for base, _, names in os.walk(directory):
+    def scan_failed(exc: OSError) -> None:
+        raise exc
+
+    for base, _, names in os.walk(directory, onerror=scan_failed):
         for name in sorted(names):
             if name.lower().endswith(".xml"):
                 yield os.path.join(base, name)
+
+
+def input_files(targets: list):
+    """Yield every file the scan will read, so a report path cannot overwrite one.
+
+    Directory mode reads every nested ``*.xml``; carve mode reads ``index.json`` and the
+    ``<offset>.bin``/``<offset>.bk2`` stream files next to it. A report path only has to match
+    one of these, not the target argument itself.
+    """
+    for target in targets:
+        if os.path.isdir(target):
+            if os.path.isfile(os.path.join(target, "index.json")):
+                yield os.path.join(target, "index.json")
+                with os.scandir(target) as entries:
+                    for entry in entries:
+                        if entry.is_file() and entry.name.lower().endswith((".bin", ".bk2")):
+                            yield entry.path
+            else:
+                yield from xml_files(target)
+        elif os.path.isfile(target):
+            yield target
+
+
+def input_name_matches(name: str, target: str) -> bool:
+    """Whether a report basename could be a name the scan reads from this directory target."""
+    name = name.lower()
+    if os.path.isdir(target):
+        if os.path.isfile(os.path.join(target, "index.json")):
+            return name == "index.json" or name.endswith((".bin", ".bk2"))
+        return name.endswith(".xml")
+    return False
+
+
+def has_symlinked_input(target: str) -> bool:
+    """Whether the scan can read a symlink to the report from this target."""
+    if os.path.isdir(target):
+        if os.path.isfile(os.path.join(target, "index.json")):
+            with os.scandir(target) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        leaf = entry.name.lower()
+                        if leaf == "index.json" or leaf.endswith((".bin", ".bk2")):
+                            return True
+        else:
+            for base, _, names in os.walk(target):
+                for name in names:
+                    if name.lower().endswith(".xml") and os.path.islink(os.path.join(base, name)):
+                        return True
+    return False
+
+
+def report_needs_input_check(path: str, targets: list) -> bool:
+    """Whether a report path has to be compared with every scanned input.
+
+    A report that already exists as a regular file, is not a symlink and has one link is reachable
+    only through its own name. When that name cannot be an input read from a directory target, and
+    no scanned input is a symlink to it, the per-file ``same_report_path`` checks can be skipped.
+    Missing reports, links, explicit file targets and input-like names are always compared.
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return True
+    name = os.path.basename(os.path.realpath(path))
+    for target in targets:
+        if os.path.isdir(target):
+            if input_name_matches(name, target) or has_symlinked_input(target):
+                return True
+        elif os.path.isfile(target):
+            return True      # an explicit file target can have any name
+    return False
 
 
 def document_mode(targets: list) -> str:
@@ -448,7 +583,8 @@ def load_documents(targets: list):
 def file_document(path: str) -> dict:
     with open(path, "rb") as f:
         data = f.read()
-    root = gi.tail_root(data) or gi.xml_root(data)
+    head, tail = gi.xml_root(data), gi.tail_root(data)
+    root = head if (head and (gi.has_xml_decl(data) or not gi.xml_complete(head, data))) else (tail or head)
     return {
         "data": data,
         "from_carve": False,
@@ -457,14 +593,23 @@ def file_document(path: str) -> dict:
     }
 
 
+def _make_parent(path: str) -> None:
+    """Create the folder an output path lives in: the scan is over by the time we write, so a missing
+    folder used to end the run in a FileNotFoundError and lose the result."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
 def write_csv(path: str, rows: list) -> None:
+    _make_parent(path)
     fields = ["source", "offset_hex", "bytes", "chunks", "root", "category", "header", "complete",
               "well_formed", "fragment", "tail_only", "truncated", "malformed", "element_count",
               "max_depth", "comments", "attributes", "refs", "platform", "platform_total", "filename",
               "parent_path", "parent_file", "xi_include", "type_attrs", "type_values", "content_values",
               "error"]
     with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
         for row in rows:
             out = dict(row)
@@ -540,6 +685,18 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="validate well-formedness and report fragments")
     args = parser.parse_args()
 
+    if args.csv and args.json and same_report_path(args.csv, args.json):
+        parser.error("--csv and --json must use different paths")
+    for flag, path in (("--csv", args.csv), ("--json", args.json)):
+        if not path:
+            continue
+        if os.path.isdir(path):
+            parser.error(f"{flag} is a directory: {path}")
+        if report_needs_input_check(path, args.targets):
+            for source in input_files(args.targets):
+                if same_report_path(path, source):
+                    parser.error(f"{flag} would overwrite the input {source}")
+
     rows = []
     mode = document_mode(args.targets)
     try:
@@ -547,6 +704,14 @@ def main() -> int:
             rows.append(file_row(doc, scan_xml(doc["data"])))
     except FileNotFoundError as exc:
         print(f"not found: {exc}", file=sys.stderr)
+        return 2
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        # Same one-line contract as gamedata_index.py: a bad carve index is an error, not a traceback.
+        where = getattr(exc, "filename", None) or args.targets[0]
+        print(f"ERROR: cannot read {where}: {getattr(exc, 'strerror', None) or exc!r}", file=sys.stderr)
         return 2
 
     agg = aggregate(rows)
@@ -556,15 +721,28 @@ def main() -> int:
         clean = check_report(rows)
     print_summary(summary, agg)
     if args.csv:
-        write_csv(args.csv, rows)
+        try:
+            write_csv(args.csv, rows)
+        except OSError as exc:
+            print(f"ERROR: cannot write {args.csv}: {exc.strerror or exc}", file=sys.stderr)
+            return 2
         print("wrote", args.csv)
     if args.json:
         public_rows = [{key: value for key, value in row.items() if key != "_scan"} for row in rows]
-        with open(args.json, "w", encoding="utf-8") as f:
-            json.dump({"summary": summary, "roots": agg["roots"], "rows": public_rows}, f, indent=1)
+        try:
+            _make_parent(args.json)
+            with open(args.json, "w", encoding="utf-8", newline="\n") as f:
+                json.dump({"summary": summary, "roots": agg["roots"], "rows": public_rows}, f, indent=1)
+        except OSError as exc:
+            print(f"ERROR: cannot write {args.json}: {exc.strerror or exc}", file=sys.stderr)
+            return 2
         print("wrote", args.json)
     return 0 if clean else 1
 
 
 if __name__ == "__main__":
+    try:  # a redirected stdout is strict ANSI code page under -I; write '?' for what it cannot encode
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     sys.exit(main())

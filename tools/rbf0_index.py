@@ -26,9 +26,18 @@ import json
 import mmap
 import os
 import re
+import stat
 import struct
 import sys
+import tempfile
 import zlib
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from file_mode import published_mode  # noqa: E402
+from replace_retry import replace as replace_retry  # noqa: E402
+from zero_span import gap_split  # noqa: E402
 
 MAGIC = b"RBF0"
 PROLOGUE = b"\xfb\xff\x01\x00"
@@ -71,7 +80,7 @@ def parse_rbf0(data, string_limit=None):
     p = 8 if wide else 4
     scalar = 8 if wide else 4
     descs = []
-    stack = []                 # [attribute_count, attributes_seen]
+    stack = []                 # [attribute_count, attributes_seen, content_started]
     strings = []
     ints = []
     floats = []
@@ -102,8 +111,8 @@ def parse_rbf0(data, string_limit=None):
                     raise RbfError("close tag is not FF FF", at)
                 if not stack:
                     raise RbfError("close without an open element", at)
-                attrs, seen = stack.pop()
-                if seen < attrs:
+                attrs, seen, content_started = stack.pop()
+                if not content_started and seen < attrs:
                     attr_mismatches += 1
                 if not stack:
                     root_end = p
@@ -114,8 +123,10 @@ def parse_rbf0(data, string_limit=None):
                     raise RbfError("text tag is not FD FF", at)
                 n = struct.unpack("<I", take(4, "text length"))[0]
                 raw = take(n, "text")
-                if stack and stack[-1][1] < stack[-1][0]:
-                    attr_mismatches += 1
+                if stack and not stack[-1][2]:
+                    if stack[-1][1] < stack[-1][0]:
+                        attr_mismatches += 1
+                    stack[-1][2] = True
                 text = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
                 if string_limit is None or len(strings) < string_limit:
                     strings.append(text)
@@ -134,9 +145,11 @@ def parse_rbf0(data, string_limit=None):
                 word0, word1, attrs = struct.unpack("<HHH", raw)
                 if word0 or word1:
                     raise RbfError(f"element header word is not zero ({word0}, {word1})", at)
-                if stack and stack[-1][1] < stack[-1][0]:
-                    attr_mismatches += 1
-                stack.append([attrs, 0])
+                if stack and not stack[-1][2]:
+                    if stack[-1][1] < stack[-1][0]:
+                        attr_mismatches += 1
+                    stack[-1][2] = True
+                stack.append([attrs, 0, False])
                 elements += 1
                 max_depth = max(max_depth, len(stack))
                 if not root:
@@ -236,34 +249,17 @@ def join_resource(rows, index, read, check_gap=True):
     j = index + 1
     while j < len(rows) and chunks < MAX_CHUNKS and len(blob) < MAX_BYTES:
         nxt = rows[j]
-        if nxt["size"] > MAX_CHUNK or nxt["head"][:4] in (MAGIC, b"PSIN"):
+        if rows[j - 1]["size"] != MAX_CHUNK or nxt["size"] > MAX_CHUNK or nxt["head"][:4] in (MAGIC, b"PSIN"):
             break
         if check_gap and nxt["offset"] > rows[j - 1]["offset"] + rows[j - 1]["stored"] + 16:
             break
         blob += read(nxt)
         chunks += 1
         parsed = parse_rbf0(blob, string_limit=None)
-        if parsed["complete"] or parsed["status"] == "bad":
+        if parsed["status"] != "truncated":
             break
         j += 1
     return blob, chunks, parsed
-
-
-def _categorise(strings):
-    """Aggregate counts only: no string is returned from here."""
-    distinct = set(strings)
-    out = {
-        "distinct": len(distinct),
-        "path_like": sum(1 for s in distinct if "/" in s),
-        "identifier_like": sum(1 for s in strings if IDENT.fullmatch(s) is not None),
-        "empty": sum(1 for s in strings if not s),
-        "keywords": {},
-    }
-    lowered = [s.lower() for s in strings]
-    for word in KEYWORDS:
-        out["keywords"][word] = {"occurrences": sum(1 for s in lowered if word in s),
-                                 "distinct": sum(1 for s in distinct if word in s.lower())}
-    return out
 
 
 def resources_from_rows(rows, read, check_gap=True, string_limit=16):
@@ -383,21 +379,20 @@ def scan_rpf(path, start=None, limit=None, progress=None, string_limit=16):
             if mm[s:s + 3] == b"KB2":
                 blen = (_u32(mm, s + 4) or 0) + 8
                 w, h = _u32(mm, s + 0x14), _u32(mm, s + 0x18)
-                if not (64 <= blen <= size - s and w and h and 16 <= w <= 8192 and 16 <= h <= 8192):
+                if not (64 <= blen <= end - s and w and h and 16 <= w <= 8192 and 16 <= h <= 8192):
                     pos = s + 1
                     continue
-                gap = mm[last:s]
-                z = gap.count(0) == len(gap)
-                zero += len(gap) if z else 0
-                unread += 0 if z else len(gap)
+                gap_zero, gap_unread = gap_split(mm, last, s)
+                zero += gap_zero
+                unread += gap_unread
                 rows.append({"offset": s, "stored": blen, "size": blen, "head": mm[s:s + 8]})
                 last = pos = s + blen
                 continue
             d = zlib.decompressobj()
             chunks, p = [], s
             try:
-                while not d.eof and p < size:
-                    block = mm[p:p + (1 << 20)]
+                while not d.eof and p < end:   # inside the --limit window, as in story_index (#712)
+                    block = mm[p:min(p + (1 << 20), end)]
                     chunks.append(d.decompress(block))
                     p += len(block)
                     if d.unused_data or d.eof:
@@ -410,18 +405,16 @@ def scan_rpf(path, start=None, limit=None, progress=None, string_limit=16):
                 pos = s + 1
                 continue
             used = p - s - len(d.unused_data)
-            gap = mm[last:s]
-            z = gap.count(0) == len(gap)
-            zero += len(gap) if z else 0
-            unread += 0 if z else len(gap)
+            gap_zero, gap_unread = gap_split(mm, last, s)
+            zero += gap_zero
+            unread += gap_unread
             rows.append(_row(out, s, used))
             last = pos = s + used
             if progress and len(rows) % 2000 == 0:
                 progress(len(rows), pos, end)
-        gap = mm[last:end]
-        z = gap.count(0) == len(gap)
-        zero += len(gap) if z else 0
-        unread += 0 if z else len(gap)
+        gap_zero, gap_unread = gap_split(mm, last, end)
+        zero += gap_zero
+        unread += gap_unread
         mspan = end - span_start
     with ArchiveReader(path) as reader:
         records = resources_from_rows(rows, reader.read, check_gap=True, string_limit=string_limit)
@@ -430,26 +423,72 @@ def scan_rpf(path, start=None, limit=None, progress=None, string_limit=16):
     return rows, records, summary
 
 
+def carved_streams(path):
+    for name in sorted(os.listdir(path)):
+        full = os.path.join(path, name)
+        # rpf9_carve.py's index.json and any .csv report sit next to the streams; they are not payloads.
+        if not name.lower().endswith((".json", ".csv")) and os.path.isfile(full):
+            yield name, full
+
+
 def scan_dir(path, string_limit=16):
     """Index already-carved files. Sorting by a leading hexadecimal file name keeps archive order."""
     entries = []
-    for name in sorted(os.listdir(path)):
-        full = os.path.join(path, name)
-        if not os.path.isfile(full):
-            continue
+    unnamed = []
+    for name, full in carved_streams(path):
         with open(full, "rb") as f:
             data = f.read()
         match = re.match(r"([0-9a-fA-F]{6,})", name)
-        offset = int(match.group(1), 16) if match else len(entries)
-        entries.append((offset, data))
+        if match:
+            entries.append((int(match.group(1), 16), data))
+        else:
+            unnamed.append(data)
+    next_offset = max((e[0] for e in entries), default=-1) + 1
+    for data in unnamed:
+        entries.append((next_offset, data))
+        next_offset += 1
     entries.sort(key=lambda e: e[0])
     rows = [_row(data, offset, len(data)) for offset, data in entries]
-    by_offset = {row["offset"]: data for row, (_, data) in zip(rows, entries)}
-    records = resources_from_rows(rows, lambda row: by_offset[row["offset"]], check_gap=False,
+    by_row = {id(row): data for row, (_, data) in zip(rows, entries)}
+    records = resources_from_rows(rows, lambda row: by_row[id(row)], check_gap=False,
                                   string_limit=string_limit)
     summary = summarise(rows, records, sum(len(d) for _, d in entries), 0, 0, "directory")
     summary["directory"] = path
     return rows, records, summary
+
+
+def write_json(path, payload):
+    """Write ``payload`` as JSON, staging regular files via a sibling temporary file."""
+    destination = os.path.realpath(path)
+    try:
+        st = os.stat(destination)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        with open(destination, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(payload, f, indent=1)
+        return
+    if st is not None:
+        # Fail before staging when an existing regular destination is not writable.
+        os.close(os.open(destination, os.O_WRONLY))
+    staged_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", delete=False,
+            dir=os.path.dirname(destination) or ".", prefix=".rbf0_index-", suffix=".tmp",
+        ) as staged:
+            staged_path = staged.name
+            json.dump(payload, staged, indent=1)
+        if os.name != "nt":
+            os.chmod(staged_path, published_mode(destination))
+        replace_retry(staged_path, destination)
+        staged_path = None
+    finally:
+        if staged_path is not None:
+            try:
+                os.unlink(staged_path)
+            except OSError:
+                pass
 
 
 def write_output(path, records, summary, all_strings=False):
@@ -463,11 +502,10 @@ def write_output(path, records, summary, all_strings=False):
             doc["sample_strings"] = r["_all_strings"] if all_strings else r["sample"]
             doc["sample_truncated"] = not all_strings and r["strings"] > len(r["sample"])
             docs.append(doc)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"summary": summary, "files": docs}, f, indent=1)
+        write_json(path, {"summary": summary, "files": docs})
         return
     with open(path, "w", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
+        writer = csv.writer(f, lineterminator="\n")
         writer.writerow(COLUMNS)
         for r in records:
             sample = "; ".join(r["sample"])
@@ -501,6 +539,16 @@ def byte_count(text):
     return value
 
 
+def same_output_path(first, second):
+    """True when writing ``second`` would truncate ``first`` (same file, path or hard link)."""
+    if os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second)):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("source", help="an .rpf archive or a directory of carved streams")
@@ -511,6 +559,12 @@ def main():
     ap.add_argument("--all-strings", action="store_true", help="write every readable string to JSON (game data)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
+    if same_output_path(a.source, a.out):
+        ap.error("output must not overwrite the source")
+    if a.strings < 0:
+        ap.exit(2, f"{ap.prog}: error: argument --strings: must be 0 or more\n")
+    if os.path.isdir(a.source) and (a.start is not None or a.limit is not None):
+        ap.error("--start and --limit apply to a single archive, not a directory")
     if os.path.isdir(a.out):
         ap.error(f"{a.out} is a folder, not a .csv or .json file")
     folder = os.path.dirname(os.path.abspath(a.out))
@@ -519,6 +573,10 @@ def main():
     limit = None if a.all_strings else a.strings
     try:
         if os.path.isdir(a.source):
+            manifest = os.path.join(a.source, "index.json")
+            if same_output_path(manifest, a.out) or (os.path.isfile(a.out) and any(
+                    same_output_path(path, a.out) for _, path in carved_streams(a.source))):
+                ap.error(f"output would overwrite a carve input: {a.out}")
             rows, records, summary = scan_dir(a.source, string_limit=limit)
         else:
             def progress(n, pos, end):
@@ -539,4 +597,8 @@ def main():
 
 
 if __name__ == "__main__":
+    try:  # a redirected stdout is strict ANSI code page under -I; write '?' for what it cannot encode
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     sys.exit(main())

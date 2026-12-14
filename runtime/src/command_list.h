@@ -3,13 +3,18 @@
 // The command-list IR (docs/d3d12_vulkan.md section 3.2): what a D3D12 command list records, kept until
 // ExecuteCommandLists replays it on Vulkan (vulkan_replay.h). This slice covers legacy and enhanced barriers and
 // render-target, depth-stencil and unordered-access clears (whole views or rectangles), copies, resolves,
-// predication, discards, immediate buffer writes, atomic copies and queries. It has no Windows or Vulkan dependency.
+// predication, discards, immediate buffer writes, atomic copies, queries, debug markers and dispatches. It has
+// no Windows or Vulkan dependency.
 
 #include <algorithm>
 #include <array>
+#include <utility>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <memory>
+#include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -32,6 +37,7 @@ inline constexpr std::uint32_t non_pixel_shader_resource = 0x40;
 inline constexpr std::uint32_t pixel_shader_resource = 0x80;
 inline constexpr std::uint32_t stream_out = 0x100;
 inline constexpr std::uint32_t indirect_argument = 0x200;
+inline constexpr std::uint32_t predication = 0x200;  // D3D12_RESOURCE_STATE_PREDICATION, the same bit
 inline constexpr std::uint32_t copy_dest = 0x400;
 inline constexpr std::uint32_t copy_source = 0x800;
 inline constexpr std::uint32_t resolve_dest = 0x1000;
@@ -146,8 +152,11 @@ inline constexpr std::uint32_t clear_depth = 0x1;
 inline constexpr std::uint32_t clear_stencil = 0x2;
 inline constexpr std::uint32_t texture_barrier_discard = 0x1;
 
-// Portable color-view interpretation. Other views inherit their resource format as before.
-enum class ColorViewFormat : std::uint32_t { resource, rgba8_unorm, rgba8_srgb, rgba8_uint };
+// The format a color view names, as a VkFormat number (0, `resource`, is the resource's own). The named values are
+// the RGBA8 family's; a typeless resource of any other family stores its view's VkFormat the same way (D3D-275).
+enum class ColorViewFormat : std::uint32_t {
+    resource = 0, rgba8_unorm = 37, rgba8_snorm = 38, rgba8_uint = 41, rgba8_sint = 42, rgba8_srgb = 43
+};
 
 // D3D12_QUERY_HEAP_TYPE and D3D12_QUERY_TYPE.
 namespace d3d12_query_heap {
@@ -171,6 +180,11 @@ inline constexpr std::uint32_t video_decode_statistics = 8;
 inline constexpr std::uint32_t pipeline_statistics1 = 10;
 } // namespace d3d12_query
 
+// A stream-output statistics query (SO_STATISTICS_STREAM0..3).
+constexpr bool is_so_statistics(std::uint32_t query_type) {
+    return query_type >= d3d12_query::so_statistics_stream0 && query_type <= d3d12_query::so_statistics_stream3;
+}
+
 // Whether a heap of `heap_type` holds queries of `query_type` (the D3D12 pairing rules).
 constexpr bool query_fits_heap(std::uint32_t heap_type, std::uint32_t query_type) {
     namespace h = d3d12_query_heap;
@@ -188,7 +202,8 @@ constexpr bool query_fits_heap(std::uint32_t heap_type, std::uint32_t query_type
 }
 
 // Bytes one resolved query takes: a UINT64 for occlusion and timestamps, D3D12_QUERY_DATA_PIPELINE_STATISTICS
-// (11 UINT64s) for pipeline statistics. 0 for the types this layer does not resolve.
+// (11 UINT64s) for pipeline statistics, D3D12_QUERY_DATA_SO_STATISTICS (2 UINT64s) for stream output. 0 for the
+// types this layer does not resolve.
 constexpr std::uint32_t query_result_size(std::uint32_t query_type) {
     namespace q = d3d12_query;
     switch (query_type) {
@@ -196,6 +211,11 @@ constexpr std::uint32_t query_result_size(std::uint32_t query_type) {
     case q::binary_occlusion:
     case q::timestamp: return 8;
     case q::pipeline_statistics: return 11 * 8;
+    // D3D12_QUERY_DATA_SO_STATISTICS: NumPrimitivesWritten, PrimitivesStorageNeeded.
+    case q::so_statistics_stream0:
+    case q::so_statistics_stream0 + 1:
+    case q::so_statistics_stream0 + 2:
+    case q::so_statistics_stream3: return 2 * 8;
     default: return 0;
     }
 }
@@ -284,6 +304,7 @@ struct CopyBuffer {
     ResourceId src;
     std::uint64_t src_offset;
     std::uint64_t size;
+    ResourceId tiled_resource = 0;  // CopyTiles uses the padded size of the sparse side
 };
 
 // D3D12_TEXTURE_COPY_LOCATION: a texture subresource, or a placed footprint in a buffer. The footprint's format is
@@ -318,6 +339,7 @@ struct CopyTexture {
     CopyLocation src;
     bool has_box;
     CopyBox box;
+    bool tile_footprint = false;  // RGBA8 CopyTiles: rows in a linear 64 KiB tile, at any byte offset
 };
 
 // CopyResource: every subresource, or the whole buffer.
@@ -326,10 +348,18 @@ struct CopyResource {
     ResourceId src;
 };
 
+// D3D12_RESOLVE_MODE values a region resolve replays.
+namespace d3d12_resolve_mode {
+inline constexpr std::uint32_t minimum = 1;
+inline constexpr std::uint32_t maximum = 2;
+inline constexpr std::uint32_t average = 3;
+}
+
 struct ResolveRegion {
     std::uint32_t dst_x;
     std::uint32_t dst_y;
     std::optional<Rect> src_rect;
+    std::uint32_t mode = d3d12_resolve_mode::average;  // colour: average only; stencil: minimum or maximum
 };
 
 // Without a region, both subresources have the same extent. A region with no source rectangle takes the
@@ -340,6 +370,76 @@ struct ResolveSubresource {
     ResourceId src;
     std::uint32_t src_subresource;
     std::optional<ResolveRegion> region = std::nullopt;
+};
+
+// Dispatch, with what it uses captured when it is recorded: the pipeline (an opaque id the replay resolves) and
+// the 32 user-data dwords the root arguments produced (s0..s31 of the translated shader, section 3.5).
+struct Dispatch {
+    std::uintptr_t pipeline;
+    std::array<std::uint32_t, 32> user_data;
+    std::uint32_t x;
+    std::uint32_t y;
+    std::uint32_t z;
+};
+
+// D3D12_VIEWPORT.
+struct Viewport {
+    float x;
+    float y;
+    float width;
+    float height;
+    float min_depth;
+    float max_depth;
+};
+
+// D3D12_VERTEX_BUFFER_VIEW / D3D12_INDEX_BUFFER_VIEW: console VAs, resolved to buffers at replay.
+struct VertexBufferView {
+    std::uint64_t va;
+    std::uint32_t size;
+    std::uint32_t stride;
+};
+
+struct IndexBufferView {
+    std::uint64_t va;
+    std::uint32_t size;
+    std::uint32_t format;  // DXGI_FORMAT_R16_UINT (57) or DXGI_FORMAT_R32_UINT (42)
+};
+
+// The views a draw captured, at the D3D12 maxima. Kept by value because the CPU descriptor slots and the bound
+// views can change after the draw is recorded, and out of line because the command variant is sized by its largest
+// member: inline they made every recorded command, barriers included, 976 bytes.
+struct DrawViews {
+    std::array<TargetView, 8> render_targets{};
+    std::array<VertexBufferView, 32> vertex_buffers{};  // by input slot
+    std::uint32_t render_target_count = 8;
+};
+
+// DrawInstanced / DrawIndexedInstanced / DispatchMesh, with everything they use captured when they are recorded:
+// D3D12 reads render-target and depth descriptors at OMSetRenderTargets, and every other piece of state is the
+// list's state at the draw. resource 0 marks an unbound render-target slot or no depth buffer. A mesh draw
+// (DispatchMesh) takes its thread-group counts in count (x), instances (y) and first (z), and ignores the vertex
+// and index buffers and the topology.
+// Render targets and vertex buffer views are inlined (8 simultaneous targets, 32 input slots), eliminating heap allocations
+// during command list recording (D3D-289).
+struct Draw {
+    std::uintptr_t pipeline = 0;
+    std::array<std::uint32_t, 32> user_data{};
+    std::shared_ptr<const DrawViews> views;  // null: no render targets or vertex buffers captured
+    TargetView depth{};
+    IndexBufferView index{};
+    std::uint32_t topology = 0;  // D3D_PRIMITIVE_TOPOLOGY
+    Viewport viewport{};       // the first; more viewports are not modelled yet
+    Rect scissor{};            // the first; D3D12 always scissors
+    std::array<float, 4> blend_factor{1, 1, 1, 1};
+    std::uint32_t stencil_front = 0;
+    std::uint32_t stencil_back = 0;
+    bool indexed = false;
+    std::uint32_t count = 0;  // vertices or indices per instance
+    std::uint32_t instances = 0;
+    std::uint32_t first = 0;  // first vertex or first index
+    std::int32_t base_vertex = 0;
+    std::uint32_t first_instance = 0;
+    bool mesh = false;
 };
 
 // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT and D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT.
@@ -385,7 +485,8 @@ struct WriteImmediate {
     std::uint32_t mode;
 };
 
-// D3D12_SUBRESOURCE_RANGE_UINT64 of a dependent resource: [begin, end) in bytes of one subresource.
+// D3D12_SUBRESOURCE_RANGE_UINT64 of a dependent resource: [begin, end) in bytes of one subresource
+// (end == UINT64_MAX is the D3D12 sentinel meaning through the end of the subresource).
 struct DependentRange {
     ResourceId resource;
     std::uint32_t subresource;
@@ -473,10 +574,89 @@ struct ResolveQueries {
     std::uint64_t offset;
 };
 
+// SetMarker, BeginEvent and EndEvent, replayed as VK_EXT_debug_utils labels when the device has them (and skipped
+// when it does not). The label is UTF-8; an end has none.
+struct DebugMarker {
+    enum class Kind : std::uint8_t { set, begin, end };
+    Kind kind;
+    std::string label;
+};
+
+// ExecuteIndirect argument kind (from ID3D12CommandSignature).
+enum class IndirectKind : std::uint8_t {
+    draw = 0,
+    draw_indexed = 1,
+    dispatch = 2,
+};
+
+struct ExecuteIndirect {
+    IndirectKind kind = IndirectKind::draw;
+    std::uint32_t stride = 0;
+    std::uint32_t max_count = 0;
+    ResourceId argument_buffer = 0;
+    std::uint64_t argument_offset = 0;
+    ResourceId count_buffer = 0;  // 0: fixed max_count; non-zero: vkCmdDraw*IndirectCount
+    std::uint64_t count_offset = 0;
+    // kind == dispatch: the compute pipeline and root arguments in effect, as Dispatch records them, so the dispatches
+    // run that pipeline with those arguments whatever the command buffer had bound. A pipeline of 0 leaves the binding
+    // as it is.
+    std::uintptr_t pipeline = 0;
+    std::array<std::uint32_t, 32> user_data{};
+};
+
+// Triangle geometry descriptor for a BLAS build (ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure).
+struct RtTriangleGeometry {
+    std::uint64_t vertex_va = 0;
+    std::uint32_t vertex_count = 0;
+    std::uint32_t vertex_stride = 0;
+    std::uint32_t vertex_format = 0;  // VkFormat (e.g. VK_FORMAT_R32G32B32_SFLOAT)
+    std::uint64_t index_va = 0;
+    std::uint32_t index_count = 0;
+    std::uint32_t index_type = 0;     // 0=NONE, 1=UINT16, 2=UINT32
+    std::uint64_t transform_va = 0;
+    bool opaque = true;
+    std::uint32_t flags = 0;          // D3D12_RAYTRACING_GEOMETRY_FLAGS (bit 0 opaque, bit 1 no duplicate any-hit)
+};
+
+// BLAS or TLAS build command (VK_KHR_acceleration_structure).
+struct BuildAccelerationStructure {
+    bool is_tlas = false;
+    bool update = false;
+    std::uint32_t build_flags = 0;
+    std::uint64_t dst_va = 0;
+    std::uint64_t src_va = 0;
+    std::uint64_t scratch_va = 0;
+    std::uint64_t instances_va = 0;
+    std::uint32_t instance_count = 0;
+    // D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS: instances_va is an array of instance_count GPU virtual addresses, one
+    // per 64-byte D3D12_RAYTRACING_INSTANCE_DESC; otherwise the descs themselves, consecutively.
+    bool instance_pointers = false;
+    std::vector<RtTriangleGeometry> triangles;
+};
+
+// CopyRaytracingAccelerationStructure. `mode` is D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE; replay supports
+// CLONE (0) and COMPACT (1) for XDXR structures.
+struct CopyAccelerationStructure {
+    std::uint64_t dst_va = 0;
+    std::uint64_t src_va = 0;
+    std::uint32_t mode = 0;
+};
+
+// EmitRaytracingAccelerationStructurePostbuildInfo, and each postbuild desc of BuildRaytracingAccelerationStructure:
+// one value per source, consecutively from `dest_va`. `type` is D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE;
+// replay supports COMPACTED_SIZE (0) and CURRENT_SIZE (3), 8 bytes each.
+struct AccelerationStructurePostbuild {
+    std::uint64_t dest_va = 0;
+    std::uint32_t type = 0;
+    std::vector<std::uint64_t> sources;
+};
+
 using Command = std::variant<TransitionBarrier, UavBarrier, AliasingBarrier, GlobalBarrier, BufferBarrier,
                              TextureBarrier, ClearRenderTarget, ClearDepthStencil, CopyBuffer, CopyTexture,
                              CopyResource, ResolveSubresource, Predication, ClearUnorderedAccess, DiscardResource,
-                             WriteImmediate, AtomicCopyBuffer, BeginQuery, EndQuery, ResolveQueries>;
+                             WriteImmediate, AtomicCopyBuffer, BeginQuery, EndQuery, ResolveQueries, DebugMarker,
+                             ExecuteIndirect, BuildAccelerationStructure, Dispatch, Draw, CopyAccelerationStructure,
+                             AccelerationStructurePostbuild>;
 
 class CommandList {
 public:
@@ -521,20 +701,24 @@ public:
     // Copies. The rules D3D12 states for the call itself are checked here; ranges against the resources are
     // checked at replay, when the resources are known.
     bool copy_buffer(const CopyBuffer& copy) {
-        if (!copy.dst || !copy.src || !copy.size) return false;
+        if (!copy.dst || !copy.src) return false;
+        if (!copy.size) return !closed_; // Native D3D12 accepts a zero-byte CopyBufferRegion as a no-op.
         return append(copy);
     }
 
     bool copy_texture(const CopyTexture& copy) {
-        if (!valid(copy.dst) || !valid(copy.src) || (copy.dst.footprint && copy.src.footprint)) return false;
+        const auto alignment = copy.tile_footprint ? 1u : texture_data_placement_alignment;
+        if (!valid(copy.dst, alignment) || !valid(copy.src, alignment) || (copy.dst.footprint && copy.src.footprint))
+            return false;
         if (copy.has_box && (copy.box.right <= copy.box.left || copy.box.bottom <= copy.box.top ||
                              copy.box.back <= copy.box.front))
-            return false;
+            return !closed_;  // D3D12 accepts empty/inverted source boxes; emit no zero-extent Vulkan region.
         return append(copy);
     }
 
     bool copy_resource(const CopyResource& copy) {
-        if (!copy.dst || !copy.src || copy.dst == copy.src) return false;
+        if (!copy.dst || !copy.src) return false;
+        if (copy.dst == copy.src) return !closed_;  // A self-copy is a legal no-op, not a failed command list.
         return append(copy);
     }
 
@@ -543,11 +727,32 @@ public:
         if (!resolve.dst || !resolve.src || resolve.dst == resolve.src) return false;
         if (const auto& region = resolve.region) {
             if (region->dst_x > INT32_MAX || region->dst_y > INT32_MAX) return false;
+            if (region->mode < d3d12_resolve_mode::minimum || region->mode > d3d12_resolve_mode::average) return false;
             if (const auto& r = region->src_rect;
                 r && (r->left < 0 || r->top < 0 || r->right <= r->left || r->bottom <= r->top))
                 return false;
         }
         return append(resolve);
+    }
+
+    // A dispatch with no groups does nothing in D3D12, and is not recorded.
+    bool dispatch(const Dispatch& dispatch) {
+        if (!dispatch.pipeline) return false;
+        if (!dispatch.x || !dispatch.y || !dispatch.z) return !closed_;
+        return append(dispatch);
+    }
+
+    // A draw with no vertices or instances, or a mesh draw with no thread groups, does nothing in D3D12, and is
+    // not recorded.
+    bool draw(const Draw& draw) {
+        if (!draw.pipeline) return false;
+        if (!draw.count || !draw.instances || (draw.mesh && !draw.first)) return !closed_;
+        return append(draw);
+    }
+    bool draw(Draw&& draw) {
+        if (!draw.pipeline) return false;
+        if (!draw.count || !draw.instances) return !closed_;
+        return append(std::move(draw));
     }
 
     // ClearRenderTargetView; the resource must be in render_target state at execution. No rects: the whole view.
@@ -557,12 +762,13 @@ public:
     }
 
     // ClearDepthStencilView; the cleared planes must be in depth_write state at execution.
-    // D3D12 requires depth in [0, 1] and at least one clear flag.
+    // A D32_FLOAT target keeps the depth exactly as given, outside [0, 1] and NaN included (measured on WARP,
+    // d3d12_clear_test); a D16 target quantizes it at replay. Flags that name no plane close the list and clear nothing.
     bool clear_depth_stencil(const TargetView& target, std::uint32_t flags, float depth, std::uint8_t stencil,
                              std::span<const Rect> rects = {}) {
         if (!valid(target)) return false;
-        if (!flags || (flags & ~(clear_depth | clear_stencil))) return false;
-        if ((flags & clear_depth) && !(depth >= 0.0f && depth <= 1.0f)) return false;
+        if (flags & ~(clear_depth | clear_stencil)) return false;
+        if (!flags) return !closed_;
         return append(ClearDepthStencil{target, flags, depth, stencil, {rects.begin(), rects.end()}});
     }
 
@@ -582,16 +788,15 @@ public:
         return append(write);
     }
 
-    // AtomicCopyBufferUINT/UINT64, with the rules of the D3D12 debug layer's ATOMICCOPYBUFFER_* messages (IDs
-    // 1027-1040 in d3d12sdklayers.h): both offsets aligned to the copy's size and at least one dependency, each on a
-    // named resource. A copy of a value onto itself (vkCmdCopyBuffer forbids the overlap) is refused too.
+    // AtomicCopyBufferUINT/UINT64: both offsets aligned to the copy's size and each dependency on a named resource with
+    // a non-empty, non-inverted range (zero dependencies is accepted by the Windows 11 WARP and RTX 5090 D3D12
+    // runtimes). A copy of a value onto itself (vkCmdCopyBuffer forbids the overlap) is refused too.
     bool atomic_copy(const AtomicCopyBuffer& copy) {
         if ((copy.bytes != 4 && copy.bytes != 8) || !copy.dst || !copy.src) return false;
         if (copy.dst == copy.src && copy.dst_offset == copy.src_offset) return false;
         if (copy.dst_offset % copy.bytes || copy.src_offset % copy.bytes) return false;
-        if (copy.dependencies.empty()) return false;
         for (const auto& d : copy.dependencies)
-            if (!d.resource) return false;
+            if (!d.resource || d.begin >= d.end) return false;
         return append(copy);
     }
 
@@ -606,11 +811,15 @@ public:
         return append(ClearUnorderedAccess{view, is_float, values, {rects.begin(), rects.end()}});
     }
 
-    // ExecuteBundle copies the closed bundle's commands at the call site. The COM layer validates D3D12 list
-    // types and bundle-only restrictions before calling this method.
-    bool execute_bundle(const CommandList& bundle) {
+    // ExecuteBundle copies the closed bundle's commands [first, last) at the call site. The COM layer validates D3D12
+    // list types and bundle-only restrictions before calling this method, and calls it once per stretch between the
+    // bundle's deferred state calls and draws (d3d12_com.cpp, GraphicsCommandList::ExecuteBundle).
+    bool execute_bundle(const CommandList& bundle, std::size_t first = 0, std::size_t last = std::size_t(-1)) {
         if (this == &bundle || closed_ || !bundle.closed_) return false;
-        commands_.insert(commands_.end(), bundle.commands_.begin(), bundle.commands_.end());
+        last = std::min(last, bundle.commands_.size());
+        if (first < last)
+            commands_.insert(commands_.end(), bundle.commands_.begin() + std::ptrdiff_t(first),
+                             bundle.commands_.begin() + std::ptrdiff_t(last));
         return true;
     }
 
@@ -654,6 +863,38 @@ public:
     // A query begun and not ended. Such a list still closes (D3D12's Close reports the error), but is not replayed.
     bool queries_open() const { return !active_.empty(); }
 
+    // Debug markers. D3D12 does not ask a list to balance its events (one list may end what another began), so
+    // they are recorded as given; the replay balances them per submission (vulkan_replay.h, emit).
+    bool marker(DebugMarker::Kind kind, std::string label = {}) {
+        if (kind == DebugMarker::Kind::end) label.clear();
+        return append(DebugMarker{kind, std::move(label)});
+    }
+
+    bool execute_indirect(const ExecuteIndirect& indirect) {
+        if (!indirect.argument_buffer || !indirect.stride || indirect.stride % 4) return false;
+        if (indirect.argument_offset % 4) return false;
+        if (!indirect.count_buffer && indirect.count_offset) return false;
+        if (indirect.count_buffer && indirect.count_offset % 4) return false;
+        if (!indirect.max_count) return !closed_;  // the PC runtime takes MaxCommandCount 0 as a no-op
+        return append(indirect);
+    }
+
+    // D3D12: acceleration structures and build scratch are 256-byte aligned; postbuild destinations 8-byte aligned.
+    bool build_acceleration_structure(BuildAccelerationStructure build) {
+        if (!build.dst_va || build.dst_va % 256 || !build.scratch_va || build.scratch_va % 256) return false;
+        if (build.update && (!build.src_va || build.src_va % 256)) return false;
+        return append(std::move(build));
+    }
+    bool copy_acceleration_structure(CopyAccelerationStructure copy) {
+        if (!copy.dst_va || !copy.src_va || copy.dst_va % 256 || copy.src_va % 256 || copy.mode > 4) return false;
+        return append(copy);
+    }
+    bool acceleration_structure_postbuild(AccelerationStructurePostbuild info) {
+        if (!info.dest_va || info.dest_va % 8 || info.type > 3 || info.sources.empty()) return false;
+        for (const auto va : info.sources)
+            if (!va || va % 256) return false;
+        return append(std::move(info));
+    }
     bool close() {
         if (closed_) return false;
         closed_ = true;
@@ -675,11 +916,11 @@ private:
     static bool valid(const TargetView& target) { return target.resource && target.layer_count; }
 
     // A placed footprint needs aligned offsets and pitches and a non-empty size.
-    static bool valid(const CopyLocation& location) {
+    static bool valid(const CopyLocation& location, std::uint32_t alignment) {
         if (!location.resource) return false;
         if (!location.footprint) return true;
         return location.width && location.height && location.depth && location.row_pitch &&
-               location.offset % texture_data_placement_alignment == 0 &&
+               location.offset % alignment == 0 &&
                location.row_pitch % texture_data_pitch_alignment == 0;
     }
 
@@ -691,6 +932,12 @@ private:
     bool append(const Command& command) {
         if (closed_) return false;
         commands_.push_back(command);
+        return true;
+    }
+    // The recording calls pass a temporary: moved, so a command's rectangles are not copied a second time.
+    bool append(Command&& command) {
+        if (closed_) return false;
+        commands_.push_back(std::move(command));
         return true;
     }
 

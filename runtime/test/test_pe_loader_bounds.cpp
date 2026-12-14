@@ -20,6 +20,8 @@
 #include "pe_loader.h"
 #endif
 
+#include "free_image_base.h"
+
 #if __has_include("../shims/shims.h")
 #include "../shims/shims.h"
 #elif __has_include("shims.h")
@@ -159,7 +161,7 @@ std::vector<uint8_t> make_base_image(uint32_t image_size = 0x2000, uint32_t file
     nt->FileHeader.NumberOfSections = 1;
     nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
     nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
-    nt->OptionalHeader.ImageBase = 0x140000000;
+    nt->OptionalHeader.ImageBase = recity_test::free_image_base(0x140000000);
     nt->OptionalHeader.AddressOfEntryPoint = 0x1000;
     nt->OptionalHeader.SizeOfHeaders = 0x200;
     nt->OptionalHeader.SizeOfImage = image_size;
@@ -717,6 +719,216 @@ void test_highlow_relocations() {
     if (hold) VirtualFree(hold, 0, MEM_RELEASE);
 }
 
+// PE/COFF spec, optional header: NumberOfRvaAndSizes is "the number of data-directory entries in the remainder of
+// the optional header". Entries past it are not directories, whatever bytes they hold.
+void test_directory_count() {
+    std::printf("\n--- NumberOfRvaAndSizes bounds the data directories ---\n");
+    auto img = make_base_image(0x2000, 0x400);
+    auto* nt = nt_header_of(img);
+    nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_DIRECTORY_ENTRY_IMPORT;  // only the export entry is a directory
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] = {0xFFFFF000u, sizeof(IMAGE_IMPORT_DESCRIPTOR)};
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT] = {0xFFFFF000u, 0x20};
+    expect_loader_success("Stale entries past NumberOfRvaAndSizes are not read as directories", img);
+}
+
+// A forwarder "kernel32.#65537" names an ordinal no export table can hold (ordinals are 16 bits). It must not be
+// truncated to ordinal 1 and bound to whatever kernel32 exports there.
+void test_forwarder_ordinal_range() {
+    std::printf("\n--- Forwarder ordinal range ---\n");
+    auto dll = make_base_image(0x2000, 0x400);
+    std::fill(dll.begin() + 0x200, dll.end(), uint8_t{0});
+    auto* dnt = nt_header_of(dll);
+    dnt->OptionalHeader.ImageBase = recity_test::free_image_base(0x150000000ull);
+    dnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT] = {0x1000, 0x100};
+    auto* ed = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(dll.data() + 0x200);  // RVA 0x1000
+    ed->Base = 1;
+    ed->NumberOfFunctions = 1;
+    ed->NumberOfNames = 1;
+    ed->AddressOfFunctions = 0x1040;
+    ed->AddressOfNames = 0x1050;
+    ed->AddressOfNameOrdinals = 0x1060;
+    const uint32_t forwarder_rva = 0x1080, name_rva = 0x10C0;
+    std::memcpy(dll.data() + 0x240, &forwarder_rva, 4);
+    std::memcpy(dll.data() + 0x250, &name_rva, 4);
+    std::memcpy(dll.data() + 0x280, "kernel32.#65537", 16);
+    std::memcpy(dll.data() + 0x2C0, "F", 2);
+    {
+        std::ofstream out(g_temp_dir / "fwd_ord.dll", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(dll.data()), static_cast<std::streamsize>(dll.size()));
+    }
+
+    auto exe = make_base_image(0x2000, 0x400);
+    std::fill(exe.begin() + 0x200, exe.end(), uint8_t{0});
+    auto* ent = nt_header_of(exe);
+    ent->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] = {0x1000, 2 * sizeof(IMAGE_IMPORT_DESCRIPTOR)};
+    auto* d = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(exe.data() + 0x200);
+    d->OriginalFirstThunk = 0x1040;
+    d->Name = 0x1080;
+    d->FirstThunk = 0x1060;
+    const uint64_t hint_name = 0x1090;
+    std::memcpy(exe.data() + 0x240, &hint_name, 8);
+    std::memcpy(exe.data() + 0x260, &hint_name, 8);
+    std::memcpy(exe.data() + 0x280, "fwd_ord.dll", 12);
+    std::memcpy(exe.data() + 0x292, "F", 2);  // after the 2-byte hint
+
+    auto path = write_temp_image(exe);
+    try {
+        rt::Loader loader(g_temp_dir);
+        rt::Module& m = loader.load(path);
+        const bool one = m.imports.size() == 1;
+        check_condition(one && m.imports[0].binding == rt::Binding::Unimplemented,
+                        "Forwarder to ordinal 65537 is not truncated to a host ordinal",
+                        one ? "bound as " + std::to_string(static_cast<int>(m.imports[0].binding))
+                            : std::to_string(m.imports.size()) + " imports");
+    } catch (const std::exception& e) {
+        fail("Forwarder to ordinal 65537 is not truncated to a host ordinal", e.what());
+    }
+}
+
+void test_headers_and_reloc_tail_bounds() {
+    std::printf("\n--- Headers vs SizeOfHeaders and Truncated Relocation Block Header ---\n");
+
+    // 1. e_lfanew + sizeof(IMAGE_NT_HEADERS64) > SizeOfImage with SizeOfHeaders < e_lfanew.
+    //    Previously passed map_image() checks and crashed dereferencing m->base + e_lfanew.
+    {
+        std::vector<uint8_t> bytes(0x2000, 0);
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(bytes.data());
+        dos->e_magic = IMAGE_DOS_SIGNATURE;
+        dos->e_lfanew = 0x1000;
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(bytes.data() + dos->e_lfanew);
+        nt->Signature = IMAGE_NT_SIGNATURE;
+        nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+        nt->FileHeader.NumberOfSections = 0;
+        nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+        nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+        nt->OptionalHeader.ImageBase = 0x140000000ull;
+        nt->OptionalHeader.SectionAlignment = 0x1000;
+        nt->OptionalHeader.FileAlignment = 0x200;
+        nt->OptionalHeader.SizeOfImage = 0x1000;
+        nt->OptionalHeader.SizeOfHeaders = 0x200;
+        nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+
+        auto path = write_temp_image(bytes);
+        bool threw = false;
+        try {
+            rt::Loader loader(g_temp_dir);
+            loader.load(path);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check_condition(threw, "NT headers past SizeOfHeaders/SizeOfImage are rejected cleanly");
+    }
+
+    // 2. SizeOfHeaders covers NT headers but truncates the section table.
+    {
+        auto bytes = make_base_image(0x2000, 0x400);
+        auto* nt = nt_header_of(bytes);
+        // e_lfanew(0x80) + sizeof(IMAGE_NT_HEADERS64)(0x108) = 0x188; section header ends at 0x1B0.
+        nt->OptionalHeader.SizeOfHeaders = 0x190;
+        auto path = write_temp_image(bytes);
+        bool threw = false;
+        try {
+            rt::Loader loader(g_temp_dir);
+            loader.load(path);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check_condition(threw, "Section table extending past SizeOfHeaders is rejected cleanly");
+    }
+
+    // 3. Relocation directory with < 8 bytes remaining at the exact end of SizeOfImage (forced relocation).
+    {
+        void* occupied = VirtualAlloc(nullptr, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        check_condition(occupied != nullptr, "Reserved preferred base for truncated reloc test");
+        if (occupied) {
+            auto bytes = make_base_image(0x2000, 0x400);
+            auto* nt = nt_header_of(bytes);
+            nt->OptionalHeader.ImageBase = reinterpret_cast<uint64_t>(occupied);
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1FFC, 4};
+            auto path = write_temp_image(bytes);
+            bool threw = false;
+            try {
+                rt::Loader loader(g_temp_dir);
+                loader.load(path);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            VirtualFree(occupied, 0, MEM_RELEASE);
+            check_condition(threw, "Truncated 4-byte relocation block at end of image is rejected cleanly");
+        }
+    }
+
+    // 4. Valid 8-byte relocation block followed by 4 trailing bytes (remaining < sizeof(IMAGE_BASE_RELOCATION)).
+    {
+        void* occupied = VirtualAlloc(nullptr, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        check_condition(occupied != nullptr, "Reserved preferred base for trailing reloc bytes test");
+        if (occupied) {
+            auto bytes = make_base_image(0x2000, 0x1400);
+            auto* nt = nt_header_of(bytes);
+            nt->OptionalHeader.ImageBase = reinterpret_cast<uint64_t>(occupied);
+            auto* sec = IMAGE_FIRST_SECTION(nt);
+            sec->VirtualAddress = 0x1000;
+            sec->Misc.VirtualSize = 0x1000;
+            sec->PointerToRawData = 0x400;
+            sec->SizeOfRawData = 0x1000;
+            // Place a 12-byte reloc dir at RVA 0x1FF4 (raw offset 0x13F4): 8-byte block + 4 trailing bytes.
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1FF4, 12};
+            IMAGE_BASE_RELOCATION hdr{};
+            hdr.VirtualAddress = 0x1000;
+            hdr.SizeOfBlock = sizeof(IMAGE_BASE_RELOCATION);
+            std::memcpy(bytes.data() + 0x13F4, &hdr, sizeof(hdr));
+            auto path = write_temp_image(bytes);
+            bool threw = false;
+            try {
+                rt::Loader loader(g_temp_dir);
+                loader.load(path);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            VirtualFree(occupied, 0, MEM_RELEASE);
+            check_condition(threw, "Trailing 4 bytes after valid relocation block are rejected cleanly");
+        }
+    }
+
+    {
+        auto bytes = make_base_image(0x2000, 0x400);
+        IMAGE_FIRST_SECTION(nt_header_of(bytes))->VirtualAddress = 0;
+        std::memcpy(bytes.data() + 0x200, bytes.data(), 0x200);
+        reinterpret_cast<IMAGE_DOS_HEADER*>(bytes.data() + 0x200)->e_lfanew = 0x7FFF0000;
+        expect_loader_rejection("Section below SizeOfHeaders is rejected", bytes, "section 0 overlaps the headers");
+    }
+
+    {
+        auto bytes = make_base_image(0x2000, 0x400);
+        auto* nt = nt_header_of(bytes);
+        nt->OptionalHeader.ImageBase = 0;
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1000, 0x0A};
+        auto* block = reinterpret_cast<IMAGE_BASE_RELOCATION*>(bytes.data() + 0x200);
+        block->VirtualAddress = 0;
+        block->SizeOfBlock = 0x0A;
+        reinterpret_cast<uint16_t*>(block + 1)[0] = static_cast<uint16_t>(IMAGE_REL_BASED_DIR64 << 12 | 0x3C);
+        expect_loader_rejection("Relocation inside the headers is rejected", bytes, "a relocation lands in the headers");
+    }
+
+    {
+        auto bytes = make_base_image(0x400, 0x400);
+        auto* nt = nt_header_of(bytes);
+        nt->OptionalHeader.SectionAlignment = 0x200;
+        nt->OptionalHeader.FileAlignment = 0x200;
+        nt->OptionalHeader.AddressOfEntryPoint = 0x200;
+        IMAGE_FIRST_SECTION(nt)->VirtualAddress = 0x200;
+        expect_loader_success("Section starting exactly at SizeOfHeaders maps successfully", bytes);
+
+        nt->OptionalHeader.ImageBase = 0;
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x300, 0x0A};
+        auto* block = reinterpret_cast<IMAGE_BASE_RELOCATION*>(bytes.data() + 0x300);
+        block->VirtualAddress = 0;
+        block->SizeOfBlock = 0x0A;
+        reinterpret_cast<uint16_t*>(block + 1)[0] = static_cast<uint16_t>(IMAGE_REL_BASED_DIR64 << 12 | 0x200);
+        expect_loader_success("DIR64 relocation at exactly SizeOfHeaders is accepted", bytes);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -724,7 +936,8 @@ int main() {
 
     const char* env_dir = std::getenv("RECITY_TEST_DIR");
     g_temp_dir = env_dir ? std::filesystem::path(env_dir)
-                         : std::filesystem::temp_directory_path() / "recity_pe_bounds_test";
+                         : std::filesystem::temp_directory_path() /
+                               ("recity_pe_bounds_test_" + std::to_string(GetCurrentProcessId()));
     std::filesystem::create_directories(g_temp_dir);
 
     try {
@@ -734,6 +947,9 @@ int main() {
         test_virtual_address_range_wrapping();
         test_boundary_exact_fits();
         test_highlow_relocations();
+        test_directory_count();
+        test_forwarder_ordinal_range();
+        test_headers_and_reloc_tail_bounds();
     } catch (const std::exception& e) {
         std::printf("FATAL: Unhandled exception during test execution: %s\n", e.what());
         ++g_failures;

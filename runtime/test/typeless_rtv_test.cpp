@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <tuple>
 
 #define EXPECT(condition) do { \
     if (!(condition)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } \
@@ -49,7 +50,7 @@ recity::ResourceBinding resource() {
     r.image = reinterpret_cast<VkImage>(std::uintptr_t{1});
     r.format = VK_FORMAT_R8G8B8A8_UNORM;
     r.width = 5; r.height = 3;
-    r.rgba8_typeless = true;
+    r.typeless = true;
     return r;
 }
 void reset_counters() {
@@ -74,7 +75,9 @@ int main() {
     const std::pair<ColorViewFormat, VkFormat> formats[] = {
         {ColorViewFormat::rgba8_unorm, VK_FORMAT_R8G8B8A8_UNORM},
         {ColorViewFormat::rgba8_srgb, VK_FORMAT_R8G8B8A8_SRGB},
-        {ColorViewFormat::rgba8_uint, VK_FORMAT_R8G8B8A8_UINT}
+        {ColorViewFormat::rgba8_uint, VK_FORMAT_R8G8B8A8_UINT},
+        {ColorViewFormat::rgba8_sint, VK_FORMAT_R8G8B8A8_SINT},
+        {ColorViewFormat::rgba8_snorm, VK_FORMAT_R8G8B8A8_SNORM},
     };
     unsigned checks = 0;
     for (const auto& [format, expected] : formats) {
@@ -97,8 +100,12 @@ int main() {
             }
             if (format == ColorViewFormat::rgba8_uint) {
                 EXPECT(captured.uint32[0] == 1 && captured.uint32[1] == 2 && captured.uint32[2] == 255 && captured.uint32[3] == 0);
+            } else if (format == ColorViewFormat::rgba8_sint) {
+                EXPECT(captured.int32[0] == 1 && captured.int32[1] == 2 && captured.int32[2] == 127 && captured.int32[3] == -1);
             } else {
-                EXPECT(std::memcmp(captured.float32, color.data(), sizeof(captured)) == 0);
+                // UNORM and sRGB views round and clamp like D3D (render_target_clear_color): 1.5 and 256 are 1.0, -1 is 0.
+                const VkClearColorValue converted = recity::detail::render_target_clear_color(expected, color);
+                EXPECT(std::memcmp(captured.float32, converted.float32, sizeof(captured)) == 0);
             }
             ++checks;
         }
@@ -107,6 +114,10 @@ int main() {
     auto conditional = vk;
     conditional.begin_conditional_rendering = +[](VkCommandBuffer, const VkConditionalRenderingBeginInfoEXT*) {};
     conditional.end_conditional_rendering = end;
+    conditional.prepare_predicate = [](VkBuffer source, VkDeviceSize offset, PredicateCapture& out) {
+        out = {source, offset, reinterpret_cast<VkBuffer>(std::uintptr_t{3}), 0, VK_NULL_HANDLE}; return true;
+    };
+    conditional.capture_predicate = [](VkCommandBuffer, const PredicateCapture&) {};
     ResourceBinding predicate{};
     predicate.buffer = reinterpret_cast<VkBuffer>(std::uintptr_t{2});
     predicate.size = 8;
@@ -123,6 +134,52 @@ int main() {
         EXPECT(prepared.commands[1].rects[0].rect.extent.height == binding.height);
         EXPECT(requested_format == expected);
         ++checks;
+    }
+    // Eight bytes, not just the low word, must fit; missing/rejected preparation cannot emit any clears.
+    {
+        CommandList list;
+        EXPECT(list.set_predication({2, 0, d3d12_predication::equal_zero}));
+        EXPECT(list.clear_render_target({1, 0, 0, 1, ColorViewFormat::rgba8_uint}, color) && list.close());
+        auto short_buffer = predicate; short_buffer.size = 4;
+        PreparedList prepared;
+        auto resolve = [&](ResourceId id) { return id == 2 ? &short_buffer : &binding; };
+        EXPECT(prepare(list, resolve, conditional, prepared) == ReplayResult::invalid_predication);
+        short_buffer.size = 8;
+        EXPECT(prepare(list, resolve, conditional, prepared) == ReplayResult::success);
+        auto unavailable = conditional; unavailable.prepare_predicate = {};
+        EXPECT(prepare(list, resolve, unavailable, prepared) == ReplayResult::unsupported);
+        unavailable = conditional;
+        unavailable.prepare_predicate = [](VkBuffer, VkDeviceSize, PredicateCapture&) { return false; };
+        EXPECT(prepare(list, resolve, unavailable, prepared) == ReplayResult::unsupported);
+        checks += 4;
+    }
+    {
+        QueryPool statistics{};
+        statistics.pool = reinterpret_cast<VkQueryPool>(std::uintptr_t{4});
+        statistics.heap_type = d3d12_query_heap::pipeline_statistics; statistics.count = 1;
+        auto queries = conditional;
+        queries.reset_query_pool = +[](VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t) {};
+        queries.begin_query = +[](VkCommandBuffer, VkQueryPool, std::uint32_t, VkQueryControlFlags) {};
+        queries.end_query = +[](VkCommandBuffer, VkQueryPool, std::uint32_t) {};
+        queries.write_timestamp = +[](VkCommandBuffer, VkPipelineStageFlagBits, VkQueryPool, std::uint32_t) {};
+        queries.copy_query_pool_results = +[](VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t,
+                                              VkBuffer, VkDeviceSize, VkDeviceSize, VkQueryResultFlags) {};
+        queries.fill_buffer = +[](VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, std::uint32_t) {};
+        queries.query_pool = [&](QueryHeapId) { return &statistics; };
+        for (bool inside : {false, true}) {
+            CommandList list;
+            if (!inside) EXPECT(list.set_predication({2, 0, d3d12_predication::equal_zero}));
+            EXPECT(list.begin_query({3, d3d12_query::pipeline_statistics, 0}));
+            if (inside) EXPECT(list.set_predication({2, 0, d3d12_predication::equal_zero}));
+            EXPECT(list.end_query({3, d3d12_query::pipeline_statistics, 0}) && list.close());
+            PreparedList prepared;
+            const auto resolve = [&](ResourceId id) { return id == 2 ? &predicate : &binding; };
+            EXPECT(prepare(list, resolve, queries, prepared) ==
+                   (inside ? ReplayResult::unsupported : ReplayResult::success));
+            EXPECT(prepare(list, resolve, queries, prepared, true) == ReplayResult::success);
+            EXPECT(prepared.statistics_segment_count == (inside ? 2u : 0u));
+            ++checks;
+        }
     }
     auto layered = binding;
     layered.mip_levels = 3; layered.array_layers = 4;
@@ -200,7 +257,7 @@ int main() {
         EXPECT(requested_range.layerCount == view.layer_count && rendering_layers == view.layer_count);
         ++checks;
     }
-    auto wrong = binding; wrong.rgba8_typeless = false;
+    auto wrong = binding; wrong.typeless = false;
     EXPECT(rejects(wrong, {1, 0, 0, 1, ColorViewFormat::rgba8_srgb}));
     wrong = binding; wrong.format = VK_FORMAT_R32_SFLOAT;
     EXPECT(rejects(wrong, {1, 0, 0, 1, ColorViewFormat::rgba8_uint}));
@@ -210,9 +267,54 @@ int main() {
     EXPECT(rejects(wrong, {1, 0, 1, 2, ColorViewFormat::rgba8_srgb}, ReplayResult::invalid_subresource));
     wrong = binding; wrong.volume = true;
     EXPECT(rejects(wrong, {1, 0, 0, 1, ColorViewFormat::rgba8_srgb}));
-    wrong = binding; wrong.samples = 4;
-    EXPECT(rejects(wrong, {1, 0, 0, 1, ColorViewFormat::rgba8_uint}));
-    checks += 8;
+    // A castable RGBA8 or BGRA8 image clears through a view in the other channel order (the device checked that the
+    // list names it); without a castable list, or for a UINT image, the other order stays refused.
+    {
+        const auto bgra8_unorm = static_cast<ColorViewFormat>(VK_FORMAT_B8G8R8A8_UNORM);
+        const auto bgra8_srgb = static_cast<ColorViewFormat>(VK_FORMAT_B8G8R8A8_SRGB);
+        auto castable = binding; castable.typeless = false; castable.castable_view_formats = true;
+        auto castable_bgra = castable; castable_bgra.format = VK_FORMAT_B8G8R8A8_UNORM;
+        const std::tuple<ResourceBinding, ColorViewFormat, VkFormat> crossings[] = {
+            {castable, bgra8_unorm, VK_FORMAT_B8G8R8A8_UNORM},
+            {castable, bgra8_srgb, VK_FORMAT_B8G8R8A8_SRGB},
+            {castable_bgra, ColorViewFormat::rgba8_unorm, VK_FORMAT_R8G8B8A8_UNORM},
+            {castable_bgra, ColorViewFormat::rgba8_srgb, VK_FORMAT_R8G8B8A8_SRGB},
+        };
+        for (const auto& [image, format, expected] : crossings) {
+            CommandList cross;
+            EXPECT(cross.clear_render_target({1, 0, 0, 1, format}, color) && cross.close());
+            EXPECT(run(cross, image, vk) == ReplayResult::success);
+            EXPECT(image_clears == 0 && attachment_clears == 1 && requested_format == expected);
+            ++checks;
+        }
+        auto typed = castable; typed.castable_view_formats = false;
+        EXPECT(rejects(typed, {1, 0, 0, 1, bgra8_unorm}));
+        EXPECT(rejects(binding, {1, 0, 0, 1, bgra8_unorm}));  // typeless RGBA8: another typeless family
+        auto uint_image = castable; uint_image.format = VK_FORMAT_R8G8B8A8_UINT;
+        EXPECT(rejects(uint_image, {1, 0, 0, 1, bgra8_unorm}));
+        checks += 3;
+    }
+    {
+        auto msaa = binding; msaa.samples = 4;
+        for (const auto [format, expected] : formats) {
+            CommandList ms_list;
+            EXPECT(ms_list.clear_render_target({1, 0, 0, 1, format}, color) && ms_list.close());
+            EXPECT(run(ms_list, msaa, vk) == ReplayResult::success);
+            const bool attachment = format != ColorViewFormat::rgba8_unorm;
+            EXPECT(image_clears == (attachment ? 0u : 1u) && attachment_clears == (attachment ? 1u : 0u));
+            EXPECT(!attachment || (requested_format == expected && rendering_layers == 1));
+            ++checks;
+        }
+        auto msaa_layered = layered; msaa_layered.mip_levels = 1; msaa_layered.samples = 4;
+        CommandList ms_layer_list;
+        EXPECT(ms_layer_list.clear_render_target({1, 0, 1, 2, ColorViewFormat::rgba8_srgb}, color) &&
+               ms_layer_list.close());
+        EXPECT(run(ms_layer_list, msaa_layered, vk) == ReplayResult::success);
+        EXPECT(attachment_clears == 1 && requested_format == VK_FORMAT_R8G8B8A8_SRGB);
+        EXPECT(requested_range.baseArrayLayer == 1 && requested_range.layerCount == 2 && rendering_layers == 2);
+        ++checks;
+    }
+    checks += 7;
     CommandList list;
     EXPECT(list.clear_render_target({1, 0, 0, 1, ColorViewFormat::rgba8_srgb}, color) && list.close());
     auto unavailable = vk; unavailable.begin_rendering = nullptr;
@@ -222,7 +324,7 @@ int main() {
     EXPECT(run(same_format, binding, unavailable) == ReplayResult::success && image_clears == 1 && !attachment_clears);
     ++checks;
     auto legacy = binding;
-    legacy.rgba8_typeless = false;
+    legacy.typeless = false;
     legacy.format = VK_FORMAT_UNDEFINED; // Existing ownerless float-only replay clients omit this metadata.
     CommandList legacy_list;
     EXPECT(legacy_list.clear_render_target({1, 0, 0, 1}, color) && legacy_list.close());

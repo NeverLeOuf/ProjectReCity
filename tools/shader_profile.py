@@ -7,6 +7,7 @@ Counts each mnemonic (number of shaders using it and total occurrences), groups 
 classifies instructions (ALU vs memory vs branch), computes operation ratios, and summarises register pressure
 per stage (VGPR/SGPR counts from `profile_shader`; `--per-shader` also lists every shader).
 In the JSON report, ratios.alu_to_memory is null when the corpus has ALU instructions and no memory instructions.
+`categories_by_stage` uses the carve index first, then a recognized stage prefix in the filename, otherwise `?`.
 
 `undecoded` counts the llvm-mc 'invalid instruction encoding' warnings shader_disasm.py copies into each .s file.
 by_word lists the four bytes at each warning position, their total occurrences and how many shaders contain them.
@@ -27,6 +28,7 @@ FAMILIES = [("s_buffer_", "smem"), ("s_load", "smem"), ("s_", "scalar"), ("v_", 
             ("buffer_", "buffer"), ("tbuffer_", "buffer"), ("image_", "image"), ("global_", "global"),
             ("flat_", "flat"), ("scratch_", "scratch"), ("exp", "export")]
 
+STAGE_PREFIX = re.compile(r"(ps|vs|gs|hs|ds|cs|ms|as|lib)_", re.IGNORECASE | re.ASCII)
 VGPR_RANGE = re.compile(r"\bv\[(\d+):(\d+)\]")
 VGPR_SINGLE = re.compile(r"\bv(\d+)\b")
 SGPR_RANGE = re.compile(r"\bs\[(\d+):(\d+)\]")
@@ -197,24 +199,29 @@ def profile_shader(text: str) -> dict:
 
 
 LLVM_MESSAGES = "; --- llvm-mc messages ---"    # the header shader_disasm.py writes above llvm-mc's stderr
+INVALID_WORD_HEADER = re.compile(r"^;\s*\S+\s+code 0x[0-9a-f]+\.\.0x[0-9a-f]+ .+, ([0-9]{1,20}) invalid words$")
 WARNING_LOCATION = re.compile(r"; <stdin>:[1-9][0-9]*:([1-9][0-9]*)")
 BYTE_ECHO = re.compile(r"; [ \t]*0x[0-9a-fA-F]{2}(?=[ \t]|$)")
 WORD = re.compile(r"[ \t]+".join([r"0x([0-9a-fA-F]{2})"] * 4) + r"(?!\S)")    # four complete 0xNN tokens
 
 
 def warning_words(text: str):
-    """Words LLVM warned about in one .s file's llvm-mc messages section, as (words, unresolved).
+    """Invalid words from a listing, as (words identified from LLVM diagnostics, unresolved count).
 
     Each 'invalid instruction encoding' warning gives one word: the four complete 0xNN tokens starting exactly
     at its one-based column of the source line LLVM echoes right after it, as e.g. 'ff ff ff d7'. A warning whose
-    position, echo or tokens don't give such a word counts as unresolved instead."""
-    if LLVM_MESSAGES not in text:    # clean shaders have no messages section
-        return [], 0
+    position, echo or tokens don't give such a word counts as unresolved instead. The listing header also gives
+    an invalid-word count when the Python decoder produces no LLVM diagnostics."""
+    header = text.partition("\n")[0].rstrip("\r")
+    count = INVALID_WORD_HEADER.fullmatch(header)
+    declared = int(count[1]) if count else 0
+    if LLVM_MESSAGES not in text:
+        return [], declared
     lines = text.splitlines()
     try:
         start = lines.index(LLVM_MESSAGES) + 1
     except ValueError:
-        return [], 0
+        return [], declared
     words, unresolved = [], 0
     for index in range(start, len(lines)):
         head = lines[index]
@@ -238,7 +245,7 @@ def warning_words(text: str):
             words.append(" ".join(word.groups()).lower())
         else:
             unresolved += 1
-    return words, unresolved
+    return words, max(unresolved, declared - len(words))
 
 
 def register_summary(reg_stage) -> dict:
@@ -263,6 +270,34 @@ def register_summary(reg_stage) -> dict:
     return out
 
 
+def carve_index_path(disasm_dir):
+    return os.path.join(os.path.dirname(os.path.realpath(disasm_dir)), "index.json")
+
+
+def stage_map(disasm_dir) -> dict:
+    """{shader file stem: stage} from shader_carve.py's index.json next to the disasm folder (the stage comes from
+    each container's program header), as rdna2spirv.stage_of reads it. Most corpus names carry no stage prefix,
+    so the name is only a fallback for shaders the index doesn't list. Empty when there is no readable index."""
+    path = carve_index_path(disasm_dir)
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            entries = json.load(f)
+        return {os.path.splitext(e["file"])[0]: e["stage"] for e in entries
+                if isinstance(e, dict) and isinstance(e.get("file"), str) and isinstance(e.get("stage"), str)}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def same_output_path(first, second):
+    """True when writing ``second`` would truncate ``first`` (same file, path or hard link)."""
+    if os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second)):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("src")
@@ -275,29 +310,48 @@ def main():
         print(f"ERROR: {a.src} {what}. Give the folder of .s files shader_disasm.py writes.", file=sys.stderr)
         return 2
     path = a.out or os.path.join(a.src, "..", "profile.json")
+    index = carve_index_path(a.src)
+    if same_output_path(index, path):
+        print(f"ERROR: output would overwrite the shader carve index {index}", file=sys.stderr)
+        return 2
+    if os.path.isdir(path):
+        print(f"ERROR: cannot write {path}: destination is a directory, not a file", file=sys.stderr)
+        return 2
     out_dir = os.path.dirname(os.path.abspath(path))
     if not os.path.isdir(out_dir):        # checked before the scan, which takes minutes on the whole corpus
         print(f"ERROR: the folder for {path} does not exist", file=sys.stderr)
         return 2
     try:
-        names = os.listdir(a.src)
+        with os.scandir(a.src) as entries:
+            shader_files = [entry for entry in entries if entry.name.endswith(".s") and entry.is_file()]
     except OSError as e:
         print(f"ERROR: cannot list {a.src}: {e.strerror or e}", file=sys.stderr)
         return 2
+    for entry in shader_files:
+        if same_output_path(entry.path, path):
+            print(f"ERROR: output would overwrite input shader {entry.path}", file=sys.stderr)
+            return 2
     occ, users = Counter(), Counter()
     word_occ, word_users = Counter(), Counter()    # warned-at word -> warnings, shaders
     unresolved = 0
-    per_stage = defaultdict(Counter)
+    categories_by_stage = defaultdict(Counter)
     reg_stage = defaultdict(list)    # stage -> [(vgpr_count, sgpr_count)]
     shaders = []
+    stages = stage_map(a.src)
     n = 0
-    for name in names:
-        if not name.endswith(".s"):
-            continue
+    for entry in shader_files:
+        name = entry.name
         n += 1
-        stage = name[:2].lower() if name[2:3] == "_" else "?"
-        with open(os.path.join(a.src, name), encoding="utf-8", errors="replace") as f:
-            text = f.read()
+        stage = stages.get(name[:-2])
+        if not stage:
+            prefix = STAGE_PREFIX.match(name)
+            stage = prefix[1].lower() if prefix else "?"
+        try:
+            with open(entry.path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError as e:
+            print(f"ERROR: cannot read {entry.path}: {e.strerror or e}", file=sys.stderr)
+            return 2
         prof = profile_shader(text)
         regs = prof["registers"]
         reg_stage[stage].append((regs["vgpr_count"], regs["sgpr_count"]))
@@ -306,7 +360,7 @@ def main():
                             "vgpr_count": regs["vgpr_count"], "sgpr_count": regs["sgpr_count"]})
         occ.update(prof["mnemonics"])
         users.update(prof["mnemonics"].keys())
-        per_stage[stage].update(prof["mnemonics"].keys())
+        categories_by_stage[stage].update(prof["categories"])
         words, bad = warning_words(text)
         word_occ.update(words)
         word_users.update(set(words))
@@ -319,11 +373,14 @@ def main():
     ratios = compute_ratios(cats)
     if ratios["alu_to_memory"] == float("inf"):
         ratios["alu_to_memory"] = None
+    ranked_users = sorted(users.items(), key=lambda item: (-item[1], item[0]))
     out = {"shaders": n, "mnemonics": len(occ),
            "families": {k: {"mnemonics": v[0], "occurrences": v[1]} for k, v in sorted(fam.items())},
            "categories": cats,
+           "categories_by_stage": dict(sorted(categories_by_stage.items())),
            "ratios": ratios,
-           "by_mnemonic": [{"m": m, "shaders": users[m], "count": occ[m]} for m, _ in users.most_common()],
+           "by_mnemonic": [{"m": m, "shaders": shader_count, "count": occ[m]}
+                           for m, shader_count in ranked_users],
            "registers": register_summary(reg_stage),
            "undecoded": {"warnings": sum(word_occ.values()) + unresolved, "unresolved": unresolved,
                          "by_word": [{"word": w, "shaders": word_users[w], "count": word_occ[w]}
@@ -331,13 +388,13 @@ def main():
     if a.per_shader:
         out["per_shader"] = sorted(shaders, key=lambda e: e["name"])
     try:
-        with open(path, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
             json.dump(out, f, indent=1, allow_nan=False)
     except OSError as e:
         print(f"ERROR: cannot write {path}: {e.strerror or e}", file=sys.stderr)
         return 2
     print(f"{n} shaders, {len(occ)} distinct mnemonics -> {os.path.abspath(path)}")
-    for k, v in sorted(fam.items(), key=lambda kv: -kv[1][1]):
+    for k, v in sorted(fam.items(), key=lambda item: (-item[1][1], item[0])):
         print(f"  {k:8} {v[0]:4} mnemonics {v[1]:>12,} uses")
     print(f"  ALU: {cats['alu']} ({ratios['alu_ratio'] * 100:.1f}%)  Memory: {cats['memory']} ({ratios['memory_ratio'] * 100:.1f}%)  Branch: {cats['branch']} ({ratios['branch_ratio'] * 100:.1f}%)")
     cum, total = 0, sum(occ.values())
@@ -349,10 +406,14 @@ def main():
     for st, r in out["registers"].items():
         print(f"  {st:2} registers: VGPR max {r['vgpr_max']} mean {r['vgpr_mean']}, "
               f"SGPR max {r['sgpr_max']} mean {r['sgpr_mean']} ({r['shaders']} shaders)")
-    print("  most widespread:", ", ".join(f"{m} ({users[m]})" for m, _ in users.most_common(12)))
+    print("  most widespread:", ", ".join(f"{m} ({count})" for m, count in ranked_users[:12]))
     print(f"  undecoded: {out['undecoded']['warnings']} LLVM warnings, {len(word_occ)} distinct words, "
           f"{unresolved} unresolved (words only in the JSON report)")
 
 
 if __name__ == "__main__":
+    try:  # a redirected stdout is strict ANSI code page under -I; write '?' for what it cannot encode
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     sys.exit(main())

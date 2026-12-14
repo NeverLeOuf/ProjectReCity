@@ -9,6 +9,9 @@ import io
 import json
 import os
 import struct
+import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -139,15 +142,148 @@ class MainTests(unittest.TestCase):
         self.assertIn("2 archives", out)
         self.assertIn("'RPF4': 2", out)
 
+    def test_equal_sized_archives_are_sorted_by_path(self):
+        self.write("z.rpf", archive_bytes())
+        self.write("a.rpf", archive_bytes())
+        with mock.patch.object(probe.os, "walk", return_value=[(self.game, [], ["z.rpf", "a.rpf"])]):
+            self.run_main()
+
+        self.assertEqual([os.path.basename(row["file"]) for row in self.rows()], ["a.rpf", "z.rpf"])
+
     def test_creates_the_output_directory(self):
         self.write("a.rpf", archive_bytes())
         self.run_main()
         self.assertTrue(os.path.isfile(self.out))
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_refresh_preserves_private_report_permissions(self):
+        self.write("a.rpf", archive_bytes())
+        self.run_main()
+        os.chmod(self.out, 0o600)
+        self.write("b.rpf", archive_bytes())
+        self.run_main()
+        self.assertEqual(len(self.rows()), 2)
+        self.assertEqual(stat.S_IMODE(os.stat(self.out).st_mode), 0o600)
+
     def test_empty_game_directory(self):
         out = self.run_main()
         self.assertEqual(self.rows(), [])
         self.assertIn("0 archives", out)
+
+    def assert_input_refused(self, destination, archive):
+        with open(archive, "rb") as f:
+            before = f.read()
+        script = os.path.join(ROOT, "tools", "rpf_probe.py")
+        result = subprocess.run(
+            [sys.executable, "-I", script, self.game, "--out", destination],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertIn("would overwrite an input archive", result.stderr)
+        with open(archive, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_report_cannot_replace_an_input_archive(self):
+        archive = self.write("a.rpf", archive_bytes())
+        self.assert_input_refused(archive, archive)
+
+    def test_report_cannot_replace_a_nested_archive(self):
+        archive = self.write("sub/a.RPF", archive_bytes())
+        self.assert_input_refused(archive, archive)
+
+    def test_report_cannot_replace_a_normalized_input_path(self):
+        archive = self.write("a.rpf", archive_bytes())
+        os.mkdir(os.path.join(self.game, "sub"))
+        destination = os.path.join(self.game, "sub", "..", "a.rpf")
+        self.assert_input_refused(destination, archive)
+
+    def test_report_cannot_replace_a_hard_link_to_an_archive(self):
+        archive = self.write("a.rpf", archive_bytes())
+        destination = os.path.join(self.tmp, "alias.json")
+        try:
+            os.link(archive, destination)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"hard links unavailable: {e}")
+        self.assert_input_refused(destination, archive)
+        self.assertTrue(os.path.samefile(archive, destination))
+
+    def test_report_cannot_replace_a_symlink_to_an_archive(self):
+        archive = self.write("a.rpf", archive_bytes())
+        destination = os.path.join(self.tmp, "alias.json")
+        try:
+            os.symlink(archive, destination)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"symlinks unavailable: {e}")
+        self.assert_input_refused(destination, archive)
+        self.assertTrue(os.path.islink(destination))
+
+    def test_report_cannot_replace_the_target_of_a_scanned_symlink(self):
+        archive = os.path.join(self.tmp, "external.rpf")
+        with open(archive, "wb") as f:
+            f.write(archive_bytes())
+        try:
+            os.symlink(archive, os.path.join(self.game, "linked.rpf"))
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"symlinks unavailable: {e}")
+        self.assert_input_refused(archive, archive)
+
+    def test_existing_unrelated_report_can_be_replaced(self):
+        original = archive_bytes()
+        archive = self.write("a.rpf", original)
+        os.makedirs(os.path.dirname(self.out))
+        with open(self.out, "w", encoding="utf-8") as f:
+            f.write("previous report\n")
+        self.run_main()
+        self.assertEqual([r["file"] for r in self.rows()], [archive])
+        with open(archive, "rb") as f:
+            self.assertEqual(f.read(), original)
+
+    def test_replace_retry_failure_preserves_the_existing_report(self):
+        previous = '[{"previous": true}]\n'
+        out_dir = os.path.dirname(self.out)
+        os.makedirs(out_dir, exist_ok=True)
+        with open(self.out, "w", encoding="utf-8", newline="\n") as f:
+            f.write(previous)
+        with mock.patch.object(probe, "replace_retry", side_effect=OSError(13, "Permission denied")):
+            with self.assertRaises(OSError):
+                probe._write_json_report(self.out, [{"new": True}])
+        with open(self.out, encoding="utf-8") as f:
+            self.assertEqual(f.read(), previous)
+
+    @unittest.skipUnless(os.name == "posix", "requires a POSIX file size limit")
+    def test_failed_write_preserves_the_existing_report(self):
+        self.write("demo.rpf", b"9FPR" + struct.pack("<I", 16) + bytes(32))
+        previous = b'{"previous": true}'
+        out_dir = os.path.dirname(self.out)
+        os.makedirs(out_dir)
+        with open(self.out, "wb") as f:
+            f.write(previous)
+
+        limited_probe = """\
+import resource
+import runpy
+import signal
+import sys
+
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (32, 32))
+runpy.run_path(sys.argv.pop(1), run_name="__main__")
+"""
+        script = os.path.join(ROOT, "tools", "rpf_probe.py")
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", limited_probe, script, self.game, "--out", self.out],
+            capture_output=True, text=True,
+        )
+
+        with open(self.out, "rb") as f:
+            self.assertEqual(f.read(), previous)
+        self.assertEqual(os.listdir(out_dir), [os.path.basename(self.out)])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertIn(self.out, result.stderr)
 
     def test_failed_scan_preserves_the_existing_report(self):
         archive = self.write("a.rpf", archive_bytes())
@@ -182,6 +318,35 @@ class MainTests(unittest.TestCase):
             self.assertEqual(probe.main(), 2)
         self.assertIn(blocked, err.getvalue())
         self.assertEqual(self.rows(), before)
+
+    def test_directory_out_is_refused_before_scanning_archives(self):
+        self.write("a.rpf", archive_bytes())
+        out_dir = os.path.join(self.tmp, "out_is_a_dir")
+        os.mkdir(out_dir)
+        err = io.StringIO()
+        argv = ["rpf_probe.py", self.game, "--out", out_dir]
+        with (mock.patch("sys.argv", argv), mock.patch.object(probe, "probe", wraps=probe.probe) as probe_fn,
+              contextlib.redirect_stderr(err)):
+            self.assertEqual(probe.main(), 2)
+        probe_fn.assert_not_called()
+        self.assertIn("directory", err.getvalue().lower())
+        self.assertEqual(os.listdir(out_dir), [])
+
+    def test_symlinked_out_updates_target_in_place(self):
+        self.write("a.rpf", archive_bytes())
+        target = os.path.join(self.tmp, "real_report.json")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("[]")
+        os.makedirs(os.path.dirname(self.out), exist_ok=True)
+        try:
+            os.symlink(target, self.out)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"symlinks unavailable: {e}")
+        self.run_main()
+        self.assertTrue(os.path.islink(self.out))
+        with open(target, encoding="utf-8") as f:
+            rows = json.load(f)
+        self.assertEqual(len(rows), 1)
 
 
 if __name__ == "__main__":

@@ -158,6 +158,26 @@ class ParseTest(unittest.TestCase):
         with self.assertRaises(rbf0_index.RbfError):
             rbf0_index.parse_rbf0(b"PSIN" + bytes(16))
 
+    def test_attribute_mismatch_counted_once_per_element(self):
+        # One element declares 1 attribute, has 0 attributes, three child elements, and a trailing value:
+        # must report 1 attribute mismatch at the first content transition (not 3 on main).
+        b = bytearray(b"RBF0")
+        b += _open(0, b"Root", attrs=1)
+        b += _open(1, b"A") + b"\xff\xff"
+        b += _open(2, b"B") + b"\xff\xff"
+        b += _open(3, b"C") + b"\xff\xff"
+        b += _value(4, 0x10, struct.pack("<I", 9), b"after")
+        b += b"\xff\xff"
+        r = rbf0_index.parse_rbf0(bytes(b))
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["attributes"], 1)
+
+        # Truncated after content starts must still record the already-observed attribute mismatch once.
+        trunc = bytearray(b"RBF0") + _open(0, b"Root", attrs=1) + _text(b"hi")
+        rt = rbf0_index.parse_rbf0(bytes(trunc))
+        self.assertEqual(rt["status"], "truncated")
+        self.assertEqual(rt["attributes"], 1)
+
     def test_attribute_count(self):
         b = bytearray(WIDE)
         b += _open(0, b"Root", attrs=2)
@@ -224,6 +244,20 @@ class JoinTest(unittest.TestCase):
         self.assertEqual(records[0]["chunks"], 1)
         self.assertEqual(summary["streams"], 2)
 
+    def test_directory_skips_the_carvers_index_and_reports(self):
+        """rpf9_carve.py writes index.json next to the streams; it and a report are not payloads."""
+        with open(os.path.join(self.root, "00000000.bin"), "wb") as f:
+            f.write(wide_blob())
+        with open(os.path.join(self.root, "00000001.bin"), "wb") as f:
+            f.write(b"PSIN" + bytes(60))
+        with open(os.path.join(self.root, "index.json"), "w", encoding="utf-8") as f:
+            f.write('[{"off": 0, "stored": 16}]')
+        with open(os.path.join(self.root, "report.csv"), "w", encoding="utf-8") as f:
+            f.write("offset,size\n")
+        rows, records, summary = rbf0_index.scan_dir(self.root)
+        self.assertEqual(summary["streams"], 2)
+        self.assertEqual(sorted(r["offset"] for r in rows), [0, 1])
+
 
 class ArgumentTest(unittest.TestCase):
     """Out-of-range scan arguments are refused before anything is written."""
@@ -250,9 +284,37 @@ class ArgumentTest(unittest.TestCase):
             self.assertNotIn("Traceback", p.stderr)
             self.assertFalse(os.path.exists(out))
 
+    def test_directory_rejects_archive_ranges(self):
+        out = os.path.join(self.root, "index.json")
+        for flag in ("--start", "--limit"):
+            with self.subTest(flag=flag):
+                result = self.run_tool(self.root, out, flag, "1")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("apply to a single archive", result.stderr)
+                self.assertFalse(os.path.exists(out))
+
     def run_tool(self, *args):
         return subprocess.run([sys.executable, "-I", TOOL, *args, "--quiet"],
                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+    def test_negative_string_count_fails_before_an_index_is_written(self):
+        carve = os.path.join(self.root, "carve")
+        os.mkdir(carve)
+        blob = WIDE + _open(0, b"TestRoot")
+        blob += _value(1, 0x60, _name(b"a"), b"label")
+        blob += _value(1, 0x60, _name(b"b"))
+        blob += _value(1, 0x60, _name(b"c"))
+        blob += b"\xff\xff"
+        with open(os.path.join(carve, "00000000.bin"), "wb") as f:
+            f.write(blob)
+        out = os.path.join(self.root, "out.json")
+
+        p = self.run_tool(carve, out, "--strings", "-1")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("--strings", p.stderr)
+        self.assertIn("must be 0 or more", p.stderr)
+        self.assertEqual(len(p.stderr.splitlines()), 1)
+        self.assertFalse(os.path.exists(out))
 
     def test_missing_source_is_an_error_not_a_traceback(self):
         out = os.path.join(self.root, "missing.json")
@@ -261,6 +323,34 @@ class ArgumentTest(unittest.TestCase):
         self.assertIn("nope.rpf", p.stderr)
         self.assertNotIn("Traceback", p.stderr)
         self.assertFalse(os.path.exists(out))
+
+    def test_directory_report_cannot_replace_a_carve_input(self):
+        manifest = os.path.join(self.root, "index.json")
+        stream = os.path.join(self.root, "00000001.bin")
+        for path, original in ((manifest, b'{"files": []}'), (stream, b"synthetic stream")):
+            with self.subTest(path=path):
+                with open(path, "wb") as f:
+                    f.write(original)
+                result = self.run_tool(self.root, path)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("would overwrite", result.stderr)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), original)
+
+    def test_directory_report_cannot_replace_a_stream_via_a_hard_link(self):
+        stream = os.path.join(self.root, "00000001.bin")
+        out = os.path.join(self.root, "report.csv")
+        with open(stream, "wb") as f:
+            f.write(b"synthetic stream")
+        try:
+            os.link(stream, out)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(str(e))
+        result = self.run_tool(self.root, out)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("would overwrite", result.stderr)
+        with open(stream, "rb") as f:
+            self.assertEqual(f.read(), b"synthetic stream")
 
     def test_unwritable_output_path_fails_before_the_scan(self):
         for out in (os.path.join(self.root, "no_such_folder", "x.json"), self.root):
@@ -322,6 +412,64 @@ class OutputTest(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             doc = json.load(f)
         self.assertEqual(doc["files"][0]["sample_strings"], ["alpha", "body"])
+
+    def test_json_failed_replace_preserves_previous_and_cleans_temp_files(self):
+        path = os.path.join(self.root, "out.json")
+        previous = '{"summary": {"previous": true}, "files": []}\n'
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(previous)
+        with mock.patch.object(rbf0_index, "replace_retry", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                rbf0_index.write_output(path, self.records, self.summary)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), previous)
+        self.assertEqual(os.listdir(self.root), ["out.json"])
+
+    def test_json_successful_write_cleans_temp_files(self):
+        path = os.path.join(self.root, "out.json")
+        rbf0_index.write_output(path, self.records, self.summary)
+        self.assertEqual(os.listdir(self.root), ["out.json"])
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        self.assertEqual(doc["summary"]["rbf0"]["resources"], 1)
+        self.assertEqual(doc["files"][0]["root"], "TestRoot")
+
+
+class ScanDirCollisionAndTrailingTest(unittest.TestCase):
+    def _make_rbf0(self, root_name):
+        raw = root_name.encode("utf-8")
+        return b"RBF0\x00\x00" + struct.pack("<H", len(raw)) + raw + struct.pack("<HHH", 0, 0, 0) + b"\xff\xff"
+
+    def test_scan_dir_keeps_each_file_on_offset_collisions(self):
+        with tempfile.TemporaryDirectory() as d:
+            # Non-hex name used to get offset=len(entries)=1, colliding with 00000001.bin, and
+            # duplicate hex prefixes (00001000.bin + 00001000_alt.bin) used to overwrite in by_offset.
+            with open(os.path.join(d, "00000001.bin"), "wb") as f:
+                f.write(self._make_rbf0("Alpha"))
+            with open(os.path.join(d, "extra.bin"), "wb") as f:
+                f.write(b"NOT_RBF0_PAYLOAD" * 8)
+            with open(os.path.join(d, "00001000.bin"), "wb") as f:
+                f.write(self._make_rbf0("First"))
+            with open(os.path.join(d, "00001000_alt.bin"), "wb") as f:
+                f.write(self._make_rbf0("Second"))
+            _, records, _ = rbf0_index.scan_dir(d)
+        self.assertEqual([r["root"] for r in records], ["Alpha", "First", "Second"])
+
+    def test_join_resource_stops_on_trailing_status(self):
+        hdr = b"RBF0\x00\x00" + struct.pack("<H", 4) + b"Root" + struct.pack("<HHH", 0, 0, 0)
+        full = hdr + b"\xfd\xff" + struct.pack("<I", 70000) + (b"A" * 70000) + b"\xff\xff"
+        c1, c2 = full[:65536], full[65536:].ljust(65536, b"\x00")
+        c3 = b"UNRELATED_NON_RBF0_CHUNK" + b"\x00" * 100
+        rows = [
+            {"offset": 0, "stored": len(c1), "size": len(c1), "head": c1[:8]},
+            {"offset": len(c1), "stored": len(c2), "size": len(c2), "head": c2[:8]},
+            {"offset": len(c1) + len(c2), "stored": len(c3), "size": len(c3), "head": c3[:8]},
+        ]
+        blobs = {0: c1, len(c1): c2, len(c1) + len(c2): c3}
+        blob, chunks, parsed = rbf0_index.join_resource(rows, 0, lambda r: blobs[r["offset"]], check_gap=False)
+        self.assertEqual(chunks, 2)
+        self.assertEqual(len(blob), 131072)
+        self.assertEqual(parsed["status"], "trailing")
 
 
 if __name__ == "__main__":

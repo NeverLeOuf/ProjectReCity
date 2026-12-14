@@ -5,6 +5,7 @@
 #include "vk_test_device.h"
 #include "../shims/d3d12_com.h"
 #include "../shims/d3d12_trace.h"
+#include "../src/gfx10_descriptors.h"
 
 #include <array>
 #include <cstdint>
@@ -28,12 +29,21 @@ struct Ref {
 
 }  // namespace
 
+static_assert(std::is_move_constructible_v<recity::Draw>);
+static_assert(std::is_move_assignable_v<recity::Draw>);
+static_assert(sizeof(recity::DrawViews::render_targets) == sizeof(recity::TargetView) * 8);
+static_assert(sizeof(recity::DrawViews::vertex_buffers) == sizeof(recity::VertexBufferView) * 32);
+// The views stay out of the variant: a recorded command is sized by its largest member, Draw included.
+static_assert(sizeof(recity::Draw) < sizeof(recity::DrawViews));
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--trace-d3d12") == 0) rt::d3d12_trace::set_enabled(true);
     else if (argc != 1) return 2;
     using namespace recity;
     vktest::Device d;
-    EXPECT(d.create());
+    const auto device_status = d.initialize();
+    if (device_status == vktest::DeviceStatus::unavailable) return 77;   // no Vulkan GPU: ctest skips
+    if (device_status != vktest::DeviceStatus::ready) return 1;
     VulkanContext context(d.device_proc, d.device, true);
     EXPECT(context.loaded());
 
@@ -95,7 +105,7 @@ int main(int argc, char** argv) {
         EXPECT(queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT);
         EXPECT(list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT);
 
-        // ExecuteBundle: a closed bundle is inlined at the call site, and its recorded sticky state spills back.
+        // ExecuteBundle: a closed bundle's state calls play on the parent, so what the bundle set stays there.
         Ref<ID3D12GraphicsCommandList8> list8;
         EXPECT(SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&list8.p))));
         list8->OMSetFrontAndBackStencilRef(1, 2);
@@ -267,7 +277,26 @@ int main(int argc, char** argv) {
         EXPECT(invalid_bundle_call([&](auto* b) { b->ClearRenderTargetView(rtv_handle, bundle_clear_color, 0, nullptr); }));
         EXPECT(invalid_bundle_call([&](auto* b) { b->ClearDepthStencilView(dsv_handle, D3D12_CLEAR_FLAG_DEPTH,
                                                                             0.5f, 0, 0, nullptr); }));
+        // A valid texture UAV descriptor, which a direct list would accept: only the bundle refuses the clear.
+        const UINT uav_uint[4] = {};
+        const FLOAT uav_float[4] = {};
+        recity::gfx10::Image uav_image{};
+        uav_image.format = recity::gfx10::format_from_vulkan(VK_FORMAT_R8G8B8A8_UNORM);
+        uav_image.width = uav_image.height = 4;
+        const auto uav_words = recity::gfx10::encode(uav_image);
+        const D3D12_CPU_DESCRIPTOR_HANDLE uav_view{reinterpret_cast<SIZE_T>(uav_words.data())};
+        EXPECT(invalid_bundle_call([&](auto* b) {
+            b->ClearUnorderedAccessViewUint({}, uav_view, rt_resource, uav_uint, 0, nullptr); }));
+        EXPECT(invalid_bundle_call([&](auto* b) {
+            b->ClearUnorderedAccessViewFloat({}, uav_view, rt_resource, uav_float, 0, nullptr); }));
         EXPECT(invalid_bundle_call([&](auto* b) { b->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO); }));
+        // Measured on the PC runtime (default adapter and WARP, d3d12_bundle_forbidden_test): these fail a bundle's Close.
+        const D3D12_VIEWPORT bundle_viewport{0, 0, 4, 4, 0, 1};
+        const D3D12_RECT bundle_scissor{0, 0, 4, 4};
+        EXPECT(invalid_bundle_call([&](auto* b) { b->RSSetViewports(1, &bundle_viewport); }));
+        EXPECT(invalid_bundle_call([&](auto* b) { b->RSSetScissorRects(1, &bundle_scissor); }));
+        EXPECT(invalid_bundle_call([&](auto* b) { b->OMSetRenderTargets(1, &rtv_handle, FALSE, nullptr); }));
+        EXPECT(invalid_bundle_call([&](auto* b) { b->ClearState(nullptr); }));
         // D3D-26: DiscardResource and the atomic copies are not allowed in a bundle; WriteBufferImmediate is
         // ("Recording command lists and bundles", the bundle restrictions and the API restrictions table).
         EXPECT(invalid_bundle_call([&](auto* b) { b->DiscardResource(rt_resource, nullptr); }));
@@ -282,7 +311,8 @@ int main(int argc, char** argv) {
             b->WriteBufferImmediate(1, &write, nullptr); }));
 
         list->Barrier(1, &group);
-        list->SetMarker(0, nullptr, 0);  // not implemented: reported once by its generated stub, recording continues
+        // Not implemented: reported once by its generated stub, recording continues.
+        list->SetProtectedResourceSession(nullptr);
         EXPECT(list->Close() == S_OK);
         EXPECT(list->Close() == E_FAIL);  // already closed
 
@@ -313,6 +343,37 @@ int main(int argc, char** argv) {
         EXPECT(SUCCEEDED(list->Reset(allocator.p, nullptr)));
         list->ClearDepthStencilView(dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 2.0f, 0, 0, nullptr);
         EXPECT(list->Close() == E_INVALIDARG);
+
+        // State-setting calls on a closed direct list or bundle are ignored and do not mutate recorded state.
+        EXPECT(SUCCEEDED(allocator->Reset()));
+        EXPECT(SUCCEEDED(list->Reset(allocator.p, nullptr)));
+        list->OMSetStencilRef(5);
+        EXPECT(list->Close() == S_OK);
+        EXPECT(rt::d3d12::front_back_stencil_ref(list8.p, front, back) && front == 5 && back == 5);
+        const FLOAT post_close_factor[4] = {0.1f, 0.2f, 0.3f, 0.4f};
+        list->OMSetStencilRef(99);
+        list->OMSetBlendFactor(post_close_factor);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->IASetIndexBuffer(nullptr);
+        list->SetPipelineState(nullptr);
+        list->ClearState(nullptr);
+        list->ExecuteBundle(bundle.p);
+        EXPECT(rt::d3d12::front_back_stencil_ref(list8.p, front, back) && front == 5 && back == 5);
+        EXPECT(list->Close() == E_FAIL);
+
+        // Post-close state calls on a closed bundle do not append calls or invalidate the bundle.
+        bundle->OMSetStencilRef(99);
+        bundle->OMSetBlendFactor(post_close_factor);
+        bundle->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+        bundle->IASetIndexBuffer(nullptr);
+        bundle->SetPipelineState(nullptr);
+        bundle->ClearState(nullptr);
+        bundle->ExecuteBundle(untouched_bundle.p);
+        EXPECT(SUCCEEDED(allocator->Reset()));
+        EXPECT(SUCCEEDED(list->Reset(allocator.p, nullptr)));
+        list->ExecuteBundle(bundle.p);
+        EXPECT(rt::d3d12::front_back_stencil_ref(list8.p, front, back) && front == 7 && back == 9);
+        EXPECT(list->Close() == S_OK);
     }
 
     EXPECT(d.run([&](VkCommandBuffer cb) {

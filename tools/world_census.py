@@ -36,6 +36,7 @@ _TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+from report_paths import same_report_path  # noqa: E402
 import world_index as WI
 
 ZHDR = re.compile(rb"\x78[\x01\x5e\x9c\xda]")
@@ -47,7 +48,7 @@ WARMUP = 8 << 20
 JOIN_MAX = 64
 BAND_GAP = 64 << 20
 GAP_CHUNK = 4 << 20
-FORMAT = 4
+FORMAT = 5  # Format 4 shards may count warm-up streams again.
 SOURCE_SAMPLE = 4096
 
 
@@ -101,7 +102,7 @@ def _mapped_source(archive, expected_id):
 def _staged_json(path, doc, **options):
     with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as directory:
         tmp = os.path.join(directory, os.path.basename(path))
-        with open(tmp, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump(doc, f, **options)
         try:
             mode = os.lstat(path).st_mode
@@ -372,7 +373,7 @@ def scan_shard(job, source_id=None):
     stats = {"streams": 0, "stored": 0, "raw_system": 0, "inflated": 0, "rejected": 0, "meta": 0,
              "map_meta": 0, "meta_other": 0, "map_meta_bytes": 0,
              "invalid": 0, "incomplete": 0, "join_max": 0, "entity_gfx": 0,
-             "entity_unresolved": 0, "adopted": 0}
+             "entity_unresolved": 0}
     rows, intervals, raw_pages, raw_system = [], [], [], []
     with _mapped_source(archive, source_id) as (m, scanned_id):
         size = len(m)
@@ -388,15 +389,21 @@ def scan_shard(job, source_id=None):
             if s % 16:
                 pos = s + 1
                 continue
+            # A stream that starts in the warm-up window belongs to the previous shard, which counts it: here it
+            # only moves the scan past its bytes, so the next stream is found on a real boundary.
+            warm_up = s < start
             try:
                 res = assemble(m, s, size)
             except (zlib.error, struct.error, IndexError):
-                stats["rejected"] += 1
+                stats["rejected"] += not warm_up
                 pos = s + 1
                 continue
             if res is None:
-                stats["rejected"] += 1
+                stats["rejected"] += not warm_up
                 pos = s + 1
+                continue
+            if warm_up:
+                pos = max(res["end"], s + 1)
                 continue
             for a, used in res["spans"]:
                 intervals.append([a, a + used])
@@ -409,9 +416,6 @@ def scan_shard(job, source_id=None):
             if not res["is_meta"]:
                 continue
             res["offset"] = s
-            if s < start:
-                stats["adopted"] += 1
-                continue
             raw_system.extend([a, a + used] for a, used in res["raw_spans"])
             stats["raw_system"] += res["raw_system"]
             if not res["complete"]:
@@ -491,7 +495,12 @@ def classify_gaps(archive, intervals, raw_pages, raw_system, scan_start, scan_en
     segments = [(a, a + need, "raw_graphics") for a, need in raw_pages]
     segments += [(a, b, "raw_system") for a, b in raw_system if b > a]
     segments.sort()
-    starts = [s[0] for s in segments]
+    max_end = []
+    hi = 0
+    for _, s1, _ in segments:
+        if s1 > hi:
+            hi = s1
+        max_end.append(hi)
     covered = sum(b - a for a, b in merged)
     result = {"covered": covered, "raw_graphics": 0, "raw_system": 0, "zero_padding": 0, "unread": 0,
               "gaps": 0, "unread_sample": [], "raw_0drp": 0,
@@ -505,12 +514,16 @@ def classify_gaps(archive, intervals, raw_pages, raw_system, scan_start, scan_en
             if cursor < a:
                 result["gaps"] += 1
                 pos = cursor
-                idx = bisect.bisect_left(starts, cursor)
+                idx = bisect.bisect_right(max_end, cursor)
                 while idx < len(segments) and segments[idx][0] < a:
                     s0, s1, kind = segments[idx]
+                    if s1 <= pos or (cursor > scan_start and s0 < cursor):
+                        idx += 1
+                        continue
                     start = max(pos, s0)
                     if start > pos:
                         _count_gap(m, pos, start, result)
+                        _audit_gap(m, pos, start, result, allow_zlib=True)
                     take = max(0, min(s1, a) - start)
                     if take:
                         result[kind] += take
@@ -556,16 +569,20 @@ def _audit_gap(m, a, b, result, allow_zlib):
         return
     p = a
     while p < b:
-        piece = m[p:min(b, p + GAP_CHUNK)]
+        end = min(b, p + GAP_CHUNK)
+        # Keep 4 bytes of lookahead so a 5-byte 0DRPz or 2-byte zlib header starting before `end`
+        # never indexes past `piece` or splits unseen across a GAP_CHUNK boundary.
+        piece = m[p:min(b, end + 4)]
         if not piece:
             break
+        limit = end - p
         q = 0
-        while True:
+        while q < limit:
             i = piece.find(SIG, q)
-            if i < 0:
+            if i < 0 or i >= limit:
                 break
             at = p + i
-            if at + 5 <= b and piece[i + 4] == VERSION:
+            if i + 4 < len(piece) and piece[i + 4] == VERSION:
                 result["gap_0drp"] += 1
                 start = at - 0x10
                 if start >= 0:
@@ -587,9 +604,9 @@ def _audit_gap(m, a, b, result, allow_zlib):
             q = i + 1
         if allow_zlib:
             q = 0
-            while True:
+            while q < limit:
                 mt = ZHDR.search(piece, q)
-                if not mt:
+                if not mt or mt.start() >= limit:
                     break
                 at = p + mt.start()
                 if at % 16:
@@ -598,7 +615,7 @@ def _audit_gap(m, a, b, result, allow_zlib):
                         if len(result["missed_zlib_offsets"]) < 50:
                             result["missed_zlib_offsets"].append(at)
                 q = mt.start() + 1
-        p += len(piece)
+        p = end
 
 
 def _expected_shards(start, end, shard_size):
@@ -619,6 +636,12 @@ def _shard_path(outdir, want):
     return os.path.join(outdir, "shard_%03d_%d_%d.json" % (want["index"], want["start"], want["end"]))
 
 
+def _row_ok(r):
+    """A row as _summarize, _duplicates and _bands read it: ints (not bool) for offset/stored/entities, a str sha1."""
+    return (isinstance(r, dict) and isinstance(r.get("sha1"), str)
+            and all(type(r.get(k)) is int for k in ("offset", "stored", "entities")))
+
+
 def _read_shard(outdir, want, source_id):
     try:
         with open(_shard_path(outdir, want), encoding="utf-8") as f:
@@ -629,7 +652,8 @@ def _read_shard(outdir, want, source_id):
             and source_id is not None and doc.get("source_id") == source_id
             and all(type(doc.get(k)) is int and doc[k] == want[k] for k in ("index", "start", "end"))
             and isinstance(doc.get("stats"), dict)
-            and all(isinstance(doc.get(k), list) for k in ("rows", "intervals", "raw_pages", "raw_system"))):
+            and all(isinstance(doc.get(k), list) for k in ("rows", "intervals", "raw_pages", "raw_system"))
+            and all(_row_ok(r) for r in doc["rows"])):
         return doc
     return None
 
@@ -657,7 +681,7 @@ def _duplicates(rows):
     ngroups = [v for v in by_name.values() if len(v) > 1]
     return {"content_groups": len(groups), "content_extra_maps": extra,
             "content_extra_entities": extra_entities,
-            "content_group_sample": [[v[0]["map_name"], len(v)] for v in groups[:20]],
+            "content_group_sample": [[v[0].get("map_name"), len(v)] for v in groups[:20]],
             "name_groups": len(ngroups), "name_extra_maps": sum(len(v) - 1 for v in ngroups)}
 
 
@@ -689,7 +713,7 @@ def _summarize(archive, start, end, data_start, size, source_id, expected, docs)
     totals = {"streams": 0, "stored": 0, "raw_system": 0, "inflated": 0, "rejected": 0, "meta": 0,
               "map_meta": 0, "meta_other": 0, "map_meta_bytes": 0,
               "invalid": 0, "incomplete": 0, "join_max": 0, "entity_gfx": 0,
-              "entity_unresolved": 0, "adopted": 0}
+              "entity_unresolved": 0}
     shards = []
     for want in expected:
         doc = docs.get(want["index"])
@@ -789,7 +813,7 @@ def main(argv=None):
     except SourceChanged as e:
         print(str(e), file=sys.stderr)
         return 1
-    if head[:4] != b"9FPR":
+    if len(head) < 8 or head[:4] != b"9FPR":  # the header ends with the u32 data start at +4
         print("not an RPF9 archive", file=sys.stderr)
         return 2
     data_start = struct.unpack_from("<I", head, 4)[0]
@@ -799,7 +823,21 @@ def main(argv=None):
     if start < data_start or start >= end:
         print("bad scan range", file=sys.stderr)
         return 2
-    os.makedirs(a.out, exist_ok=True)
+    if same_report_path(a.archive, a.out):
+        print("error: --out must not overwrite the input archive", file=sys.stderr)
+        return 2
+    if os.path.isfile(a.out):
+        print(f"error: --out {a.out} is a file, not a directory", file=sys.stderr)
+        return 2
+    for report in ("summary.json", "maps.json"):
+        if same_report_path(a.archive, os.path.join(a.out, report)):
+            print(f"error: --out reports would overwrite input archive: {a.archive}", file=sys.stderr)
+            return 2
+    try:
+        os.makedirs(a.out, exist_ok=True)
+    except OSError as e:
+        print(f"error: cannot create output directory {a.out}: {e.strerror or e}", file=sys.stderr)
+        return 2
     expected = _expected_shards(start, end, a.shard_size)
     t0 = time.time()
     docs = _load_shards(a.out, expected, source_id) if a.resume or a.merge_only else {}
@@ -859,4 +897,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    try:  # a redirected stdout is strict ANSI code page under -I; write '?' for what it cannot encode
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     sys.exit(main())

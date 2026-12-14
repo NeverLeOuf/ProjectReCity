@@ -54,27 +54,34 @@ produces should ever leave your machine.
 **The game does not boot yet.** Everything that can be prepared without the game's executable is prepared, so the
 first real boot attempt can start the day a developer has one.
 
+This table includes the upstream Leonida work merged on 2026-11-24 (Leonida `2d53a80`, 2026-11-23; see
+[License and credits](#license-and-credits)).
+
 | Area | Progress | Notes |
 |---|---|---|
 | 🔍 Copy detection & checks | ![100%](https://img.shields.io/badge/-done-brightgreen) | v1.0.2.1, every file's size and SHA-256 |
 | 🎨 Shader extraction | ![100%](https://img.shields.io/badge/-26%2C503%2F26%2C503-brightgreen) | carve → unpack → disassemble |
-| 🧠 Shader translation (RDNA2 → SPIR-V) | ![100%](https://img.shields.io/badge/-26%2C503%2F26%2C503-brightgreen) | all pass `spirv-val` with LLVM 21; LLVM 23 still rejects 1,471 |
+| 🧠 Shader translation (RDNA2 → SPIR-V) | ![100%](https://img.shields.io/badge/-26%2C503%2F26%2C503-brightgreen) | all translated with LLVM 23 (Linux and Windows); all pass `spirv-val` since `dcd8ecf` fixed the last two (Leonida's reruns) |
 | 🌊 Wave64 on NVIDIA / Intel | ![partial](https://img.shields.io/badge/-partial-yellow) | compute & mesh exact via emulation; VS/PS/GS cross-half ops approximate |
 | 🧪 Translator on real GPUs | ![partial](https://img.shields.io/badge/-30%2B%20GPU%2Fdriver%20combos-yellow) | NVIDIA Turing→Blackwell, AMD GCN3→RDNA4, Intel, Apple M1, llvmpipe |
-| 🧱 Models | ![partial](https://img.shields.io/badge/-partial-yellow) | OBJ with names, UVs, materials; some layouts still rejected |
-| 🖼️ Textures | ![partial](https://img.shields.io/badge/-partial-yellow) | DDS export; BCPack pool entries skipped for now |
+| 🧱 Models | ![mostly](https://img.shields.io/badge/-382%2C781%20decoded-yellowgreen) | OBJ with names, UVs, materials; zero decode failures over ten archives; full `levels.rpf` OBJ export pending |
+| 🖼️ Textures | ![mostly](https://img.shields.io/badge/-mostly-yellowgreen) | DDS export; clean-room BCPack decoder for BC1–BC7; chunks that need a history table are recorded, not guessed |
 | 🔊 Audio | ![100%](https://img.shields.io/badge/-done-brightgreen) | lossless Ogg Opus, PCM WAV, XMA2 via ffmpeg |
 | 📻 Radio & music data | ![partial](https://img.shields.io/badge/-measured-yellow) | 1,589 records with exact durations; no per-track offsets |
-| ⚙️ Loader & system shims | ![partial](https://img.shields.io/badge/-stand--in%20only-yellow) | runs a test executable end to end; never met the real one |
-| 🖥️ Xbox D3D12 → Vulkan | ![partial](https://img.shields.io/badge/-in%20progress-orange) | resources, barriers, copies, queries work; no pipelines, draws or present yet |
+| ⚙️ Loader & system shims | ![partial](https://img.shields.io/badge/-stand--in%20only-yellow) | runs a test executable end to end; controllers through GameInput on SDL3; `--trace-d3d12`; Leonida's contributors report boot attempts reaching the 13th known stop ([docs/retail_boot_chain.md](docs/retail_boot_chain.md)), not reproduced here |
+| 🖥️ Xbox D3D12 → Vulkan | ![partial](https://img.shields.io/badge/-in%20progress-orange) | resources, root signatures, pipelines and draws run on Vulkan; `PresentX` wired; console list tail and descriptor-table records still open |
+| 🌐 Ray tracing (BVH) | ![partial](https://img.shields.io/badge/-in%20progress-orange) | BLAS/TLAS built on the GPU in the console's BVH4 layout; serialization not done |
+| 🧩 Mods | ![partial](https://img.shields.io/badge/-early-yellow) | `Mods.bat` manager, archetype swaps and first-person camera loaded; they take effect once the game's lookup is hooked |
 | 🎮 Playable | ![no](https://img.shields.io/badge/-not%20yet-red) | — |
 
-The full breakdown, with the evidence behind every line, lives in [ROADMAP.md](ROADMAP.md).
+The full breakdown, with the evidence behind every line, lives in [ROADMAP.md](ROADMAP.md). To measure the state of
+your own checkout, run `python -I tools/progress_dashboard.py --out <folder outside the repo>`
+([notes](docs/progress_dashboard.md)).
 
 ## 🚀 Quick start
 
-You need your own copy of the Xbox Series package (v1.0.2.1), a Windows 10/11 PC and roughly **350 GB** of scratch
-space.
+You need your own copy of the Xbox Series package (v1.0.2.1), a Windows 10/11 PC and roughly **400 GB** of scratch
+space (as Windows Explorer counts it; `--work` puts it on another drive).
 
 ```powershell
 git clone --recursive https://github.com/pixl27/ProjectReCity
@@ -117,11 +124,13 @@ Command-line options, Linux, Wine/Proton and the wave64 switch are covered in
 | Folder | What lives there |
 |---|---|
 | `make_game.py`, `Build.bat` | the one-click build |
+| `Mods.bat`, `mods/` | the mod manager and example mods ([docs/modding.md](docs/modding.md)) |
 | `tools/` | shader carving, translation, asset indexing, research helpers (Python, stdlib only) |
 | `tools/rpf9dump/` | bulk asset exporter (.NET) |
 | `runtime/` | `gta6rt`: PE loader, system shims, D3D12 → Vulkan layer, tests |
 | `game/` | per-version file manifests |
 | `viewer/` | browser map viewer for the exported world |
+| `ports/` | another runtime kept side by side as a separate program: xcl (GPL-2.0-only) ([ports/README.md](ports/README.md)) |
 | `tests/` | ~3,000 unit tests that need no game data |
 
 ## ❓ FAQ
@@ -158,8 +167,26 @@ Never attach game files, extracted assets or generated shaders to an issue or pu
 Project ReCity is free software under the **GNU General Public License v3.0 or later**; see [LICENSE](LICENSE).
 Third-party code keeps its own license.
 
-- Project ReCity is derived from Leonida by ItsNotRexed and contributors (GPL-3.0-or-later), and has been modified
-  since 2026-11-22; [CHANGELOG.md](CHANGELOG.md) lists the changes. The full authorship is in the git history.
+- **Leonida** by ItsNotRexed and its 650+ contributors (GPL-3.0-or-later). Project ReCity is derived from it and has
+  been modified since 2026-11-22; [CHANGELOG.md](CHANGELOG.md) lists the changes. Leonida's history up to `2d53a80`
+  (2026-11-23) is merged here, every commit with its original author, date and message, so `git log` and
+  `git blame` show who wrote what. Commits after 2026-11-22 have new ids here (Leonida's `2d53a80` is `8678255`): a
+  Microsoft SDK cache committed by mistake was removed from the history (see the CHANGELOG). The original repository
+  (`ItsNotRexed/Leonida`) is no longer on GitHub; references such as "Leonida #313" in the docs are its issue and
+  pull-request numbers.
+- [GTA6-PC-Port-Archive](https://github.com/Guernica4u/GTA6-PC-Port-Archive) by Guernica4u: the preserved copy of
+  Leonida's history the merge was taken from.
+
+Another runtime ships in [`ports/`](ports/README.md) as a **separate program**, with its full history, its
+authors and its own licence. ReCity's own files (`runtime/`, `tools/`, `scripts/`, …) contain none of its code;
+what may be taken from it is in [docs/related_projects.md](docs/related_projects.md):
+
+- [xcl](https://github.com/ivall/xcl) by ivall and 60 contributors, in `ports/xcl`: an Xbox Series compatibility
+  layer for Windows, in Rust, that translates RDNA2 shaders to DXIL. **GPL-2.0-only**, which cannot be combined with
+  this project's licence: it stays a separate work next to ReCity, and only facts it measured are reused.
+
+Third-party code and references:
+
 - [rpf9-explorer](https://github.com/breadbbbb/rpf9-explorer) by breadbbbb: the RPF9 model, texture-pool and AWC
   decoders used by `tools/rpf9dump` (git submodule).
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT): GFX10 resource-descriptor layout

@@ -18,7 +18,13 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import zlib
+
+# `python -I` leaves the script's directory off sys.path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from replace_retry import replace as replace_retry  # noqa: E402
+from shader_carve_accel import entry_search  # noqa: E402
 
 ENTRY = re.compile(rb"([\x21-\x7e]{3,200})\x00(.)(....)(....)\3(....)", re.DOTALL)
 STAGES = {0: "ps", 1: "vs", 2: "gs", 3: "hs", 4: "ds", 5: "cs", 6: "lib", 13: "ms", 14: "as"}
@@ -83,23 +89,33 @@ def main(argv=None) -> int:
         ap.error(f"{src} is not a file")
     if os.path.getsize(src) == 0:
         ap.error(f"{src} is empty")
-    os.makedirs(out, exist_ok=True)
+    if os.path.isfile(out):
+        ap.error(f"{out} is a file, not a folder")
+    try:
+        os.makedirs(out, exist_ok=True)
+    except OSError as e:  # a regular file where a parent folder is expected
+        ap.error(f"cannot create {out}: {e.strerror or e}")
     index, seen, used, bad = [], {}, set(), 0
-    with open(src, "rb") as fh:
-        m = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
-        for mt in ENTRY.finditer(m):
+    with (open(src, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as m,
+          entry_search(m, ENTRY) as search):
+        pos = 0
+        while (mt := search(pos)) is not None:
+            # A rejected header is rescanned past its name (a real entry can start inside it); a carved
+            # shader resumes after its stored bytes, so deflate output never becomes a name or a match.
+            pos = mt.end(1) + 1
             name = mt.group(1).decode("latin-1")
             stored = struct.unpack("<I", mt.group(3))[0]
             size = struct.unpack("<I", mt.group(5))[0]
             if not (16 < stored < 64 << 20 and 32 < size < 256 << 20):
                 continue
             start = mt.end()
+            decompressor = zlib.decompressobj(-15)
             try:
-                data = zlib.decompressobj(-15).decompress(m[start:start + stored], size + 1)
+                data = decompressor.decompress(m[start:start + stored], size + 1)
             except zlib.error:
                 bad += 1
                 continue
-            if data[:4] != b"DXBC" or len(data) != size:
+            if not decompressor.eof or data[:4] != b"DXBC" or len(data) != size:
                 bad += 1
                 continue
             try:
@@ -108,18 +124,23 @@ def main(argv=None) -> int:
             except ValueError:
                 bad += 1
                 continue
+            pos = start + stored
             fname = file_name(name, seen, used)
             with open(os.path.join(out, fname), "wb") as f:
                 f.write(data)
             index.append({"name": name, "file": fname, "offset": mt.start(), "kind": mt.group(2)[0],
                           "stage": stage, "sm": sm, "size": size, "parts": {k: v[1] for k, v in p.items()}})
+    if not index:
+        print(f"ERROR: no shaders carved from {src} (rejected candidates: {bad}).", file=sys.stderr)
+        return 1
     # make_game.py takes index.json as proof the carve finished: write it last, under another name, then rename.
-    tmp = os.path.join(out, "index.json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(index, f, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, os.path.join(out, "index.json"))
+    with tempfile.TemporaryDirectory(dir=out, prefix=".shader-index-") as staging:
+        tmp = os.path.join(staging, "index.json")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(index, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        replace_retry(tmp, os.path.join(out, "index.json"))
     from collections import Counter
     print(f"{len(index)} shaders carved, {bad} candidates rejected")
     print("stages:", dict(Counter(e["stage"] for e in index)))
@@ -129,4 +150,8 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    try:  # a redirected stdout is strict ANSI code page under -I; write '?' for what it cannot encode
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     sys.exit(main())

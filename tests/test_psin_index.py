@@ -151,6 +151,51 @@ ENUMS = [
 ]
 
 
+def make_lsns(blocks):
+    """An LSNS payload: block count, (kind, bytes) table, then the blocks (filler records)."""
+    table = struct.pack("<I", len(blocks)) + b"".join(struct.pack("<II", k, len(d)) for k, d in blocks)
+    return table + b"".join(d for _k, d in blocks)
+
+
+class TestLsns(unittest.TestCase):
+    def test_blocks_fill_the_section(self):
+        payload = make_lsns([(0x101, bytes(range(32))), (0x207, b"\xab" * 48)])
+        self.assertEqual(P.decode_lsns(payload), [(0x101, 32), (0x207, 48)])
+        record = P.parse(make_psin([("LSCH", b""), ("LSNS", payload), ("LGID", b"")]))
+        self.assertTrue(record["complete"])
+        self.assertEqual((record["lsns_blocks"], record["lsns_records"], record["lsns_error"]), (2, 5, ""))
+        section = [s for s in record["sections"] if s["tag"] == "LSNS"][0]
+        self.assertEqual(section["blocks"], [{"kind": "0x101", "bytes": 32}, {"kind": "0x207", "bytes": 48}])
+
+    def test_empty_section(self):
+        record = P.parse(make_psin([("LSNS", struct.pack("<I", 0)), ("LGID", b"")]))
+        self.assertEqual((record["lsns_blocks"], record["lsns_records"]), (0, 0))
+        self.assertEqual(P.summarize([record])["lsns_empty"], 1)
+
+    def test_errors(self):
+        cases = {
+            "shorter than its block count": b"\x01",
+            "runs past the section": struct.pack("<I", 3) + bytes(8),
+            "not a multiple of 16": make_lsns([(0x101, bytes(20))]),
+            "do not fill the section": make_lsns([(0x101, bytes(16))]) + bytes(16),
+        }
+        for message, payload in cases.items():
+            with self.subTest(message):
+                with self.assertRaisesRegex(ValueError, message):
+                    P.decode_lsns(payload)
+                record = P.parse(make_psin([("LSNS", payload)]))
+                self.assertIn(message, record["lsns_error"])
+                self.assertIsNone(record["lsns_blocks"])
+                self.assertTrue(record["complete"])        # a bad LSNS does not break the section walk
+
+    def test_summary_kinds(self):
+        records = [P.parse(make_psin([("LSNS", make_lsns([(0x101, bytes(16)), (0x11c, bytes(32))]))])),
+                   P.parse(make_psin([("LSNS", make_lsns([(0x101, bytes(16))]))]))]
+        summary = P.summarize(records)
+        self.assertEqual(summary["lsns_kinds"], {"0x101": 2, "0x11c": 1})
+        self.assertEqual((summary["lsns_decoded"], summary["lsns_records"], summary["lsns_errors"]), (2, 4, 0))
+
+
 class TestSchema(unittest.TestCase):
     def test_lsch_layout(self):
         got = P.decode_lsch(make_lsch(SCHEMA))
@@ -210,8 +255,91 @@ class TestSchema(unittest.TestCase):
         self.assertIn("LSCH", got["schema_error"])
         self.assertEqual(got["enums"], 0)
 
+    def test_lenm_error_before_valid_lsch_is_preserved(self):
+        got = P.parse(make_psin([("LENM", b"\x01\x02\x03"), ("LSCH", make_lsch(SCHEMA))]), schema=True)
+        self.assertTrue(got["complete"])
+        self.assertEqual(got["structs"], 2)
+        self.assertIsNone(got["enums"])
+        self.assertIn("LENM: no enum count", got["schema_error"])
+        self.assertEqual(P.summarize([got])["schema_errors"], 1)
+        self.assertTrue(got["schema"]["lsch"])
+        self.assertFalse(got["schema"]["lenm"])
+        self.assertIn("LENM: no enum count", got["schema"]["reason"])
+
+    def test_both_lsch_and_lenm_errors_are_preserved(self):
+        for sections in (
+            [("LSCH", b"\x01\x02\x03"), ("LENM", b"\x01\x02\x03")],
+            [("LENM", b"\x01\x02\x03"), ("LSCH", b"\x01\x02\x03")],
+        ):
+            with self.subTest(order=[t for t, _ in sections]):
+                got = P.parse(make_psin(sections), schema=True)
+                self.assertIn("LSCH: no struct count", got["schema_error"])
+                self.assertIn("LENM: no enum count", got["schema_error"])
+                self.assertIn("LSCH: no struct count", got["schema"]["reason"])
+                self.assertIn("LENM: no enum count", got["schema"]["reason"])
+
+    def test_lsch_check_schema_error_does_not_mask_lenm_decode_error(self):
+        bad_lsch = make_lsch([(joaat("Bad"), 0, 0x8, 2, [(joaat("x"), 8, 0x21, 0, 0, 0)])])
+        got = P.parse(make_psin([("LSCH", bad_lsch), ("LENM", b"\x01\x02\x03")]), schema=True)
+        self.assertIn("past size", got["schema_error"])
+        self.assertIn("LENM: no enum count", got["schema_error"])
+        self.assertTrue(got["schema"]["lsch"])
+        self.assertFalse(got["schema"]["lenm"])
+        self.assertEqual(got["schema"]["reason"], "LENM: no enum count fills 3 bytes")
+
+    def test_first_lsch_or_lenm_error_is_not_overwritten_by_duplicate_section(self):
+        got = P.parse(make_psin([("LSCH", b"\x01\x02\x03"), ("LSCH", make_lsch(SCHEMA)), ("LENM", b"")]), schema=True)
+        self.assertIsNone(got["structs"])
+        self.assertIn("LSCH: no struct count", got["schema_error"])
+        self.assertFalse(got["schema"]["lsch"])
+        self.assertIn("LSCH: no struct count", got["schema"]["reason"])
+
+
 
 class TestCli(unittest.TestCase):
+    def test_schema_on_truncated_psin(self):
+        # Found by @kapitche on #776: --schema read r["schema"] on a record parse() had returned early.
+        good = make_psin([("LSCH", make_lsch(SCHEMA)), ("LENM", make_lenm(ENUMS))])
+        cases = {
+            "00000001.bin": good[:4] + struct.pack(">I", 9999) + good[8:],   # first section past EOF
+            "00000002.bin": make_psin([], first=32, table_bytes=16),          # no first section header
+            "00000003.bin": good[:-4],                                        # LENM cut short
+            "00000004.bin": good,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, blob in cases.items():
+                with open(os.path.join(tmp, name), "wb") as f:
+                    f.write(blob)
+            p = subprocess.run([sys.executable, "-I", TOOL, tmp, "--json", "--schema"],
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            files = {r["file"]: r for r in json.loads(p.stdout)["files"]}
+            self.assertEqual(len(files), 4)
+            for r in files.values():   # one shape for every record
+                self.assertEqual(set(r["schema"]), {"structs", "enums", "lsch", "lenm", "reason"})
+            first = files["00000001.bin"]["schema"]
+            self.assertEqual((first["structs"], first["enums"], first["lsch"], first["lenm"]), ([], [], False, False))
+            self.assertIn("outside the file", first["reason"])
+            self.assertIn("first section header", files["00000002.bin"]["schema"]["reason"])
+            cut = files["00000003.bin"]["schema"]
+            self.assertTrue(cut["lsch"])
+            self.assertFalse(cut["lenm"])
+            self.assertEqual(len(cut["structs"]), 2)
+            self.assertIn("no whole LENM section", cut["reason"])
+            self.assertEqual(files["00000004.bin"]["schema"]["reason"], "")
+            t = subprocess.run([sys.executable, "-I", TOOL, tmp, "--schema"], capture_output=True, text=True)
+            self.assertEqual(t.returncode, 0, t.stderr)
+            self.assertNotIn("Traceback", t.stderr)
+            self.assertIn("schema: no whole LSCH section", t.stdout)
+
+    def test_schema_reason_for_missing_and_bad_sections(self):
+        got = P.parse(make_psin([("LGID", b"")]), schema=True)["schema"]
+        self.assertEqual(got["reason"], "no LSCH section; no LENM section")
+        got = P.parse(make_psin([("LSCH", b"\x01\x02\x03"), ("LENM", b"")]), schema=True)["schema"]
+        self.assertFalse(got["lsch"])
+        self.assertTrue(got["lenm"])
+        self.assertIn("LSCH: no struct count", got["reason"])
+
     def test_json_schema(self):
         with tempfile.TemporaryDirectory() as tmp:
             with open(os.path.join(tmp, "00000001.bin"), "wb") as f:

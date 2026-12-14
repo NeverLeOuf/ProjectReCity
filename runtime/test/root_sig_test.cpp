@@ -22,6 +22,13 @@ void check(bool condition, const char* what) {
     if (!condition) ++g_failures;
 }
 
+// Checks of the host serializer itself, not of the shim: Microsoft's d3d12.dll rejects the Xbox flag byte, Wine's
+// (vkd3d) doesn't validate it. Runtime-dependent, as the host deserializer check below.
+void check_host_rejects(HRESULT hr, const char* what) {
+    if (FAILED(hr)) check(true, what);
+    else std::printf("SKIP %s (this host's serializer accepts it; runtime-dependent)\n", what);
+}
+
 struct Blobs {
     ID3DBlob* blob = nullptr;
     ID3DBlob* error = nullptr;
@@ -85,7 +92,7 @@ void test_versioned_1_0() {
     {
         Blobs blobs;
         HRESULT hr = D3D12SerializeVersionedRootSignature(&xbox, &blobs.blob, &blobs.error);
-        check(FAILED(hr), "versioned 1.0 with Xbox flags 0x03000000 is rejected by the PC serializer");
+        check_host_rejects(hr, "versioned 1.0 with Xbox flags 0x03000000 is rejected by the PC serializer");
     }
 
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC cleared{};
@@ -109,7 +116,7 @@ void test_versioned_1_1() {
     {
         Blobs blobs;
         HRESULT hr = D3D12SerializeVersionedRootSignature(&xbox, &blobs.blob, &blobs.error);
-        check(FAILED(hr), "versioned 1.1 with Xbox flags 0x03000000 is rejected by the PC serializer");
+        check_host_rejects(hr, "versioned 1.1 with Xbox flags 0x03000000 is rejected by the PC serializer");
     }
 
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC cleared{};
@@ -146,7 +153,7 @@ void test_versioned_1_2(bool supports_1_2) {
     {
         Blobs blobs;
         HRESULT hr = D3D12SerializeVersionedRootSignature(&xbox, &blobs.blob, &blobs.error);
-        check(FAILED(hr), "versioned 1.2 with Xbox flags 0x03000000 is rejected by the PC serializer");
+        check_host_rejects(hr, "versioned 1.2 with Xbox flags 0x03000000 is rejected by the PC serializer");
     }
 
     Blobs blobs;
@@ -251,7 +258,7 @@ void test_legacy_entry_point() {
     {
         Blobs blobs;
         HRESULT hr = D3D12SerializeRootSignature(&xbox, D3D_ROOT_SIGNATURE_VERSION_1_0, &blobs.blob, &blobs.error);
-        check(FAILED(hr), "legacy serializer rejects flags 0x03000000");
+        check_host_rejects(hr, "legacy serializer rejects flags 0x03000000");
     }
 
     D3D12_ROOT_SIGNATURE_DESC cleared{};
@@ -372,8 +379,8 @@ void test_registered_shim(bool supports_1_2) {
 }
 
 void test_deserializer() {
-    // A blob whose RTS0 flags carry the Xbox high byte is rejected by the host
-    // deserializer; the shim clears the byte on a copy and succeeds.
+    // The host deserializer checks the container hash and hands an Xbox high byte back in the flags; the shim
+    // clears the byte on a copy, rehashes it and succeeds.
     D3D12_ROOT_SIGNATURE_DESC desc = make_legacy_desc(0);
     Blobs blobs;
     HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blobs.blob, &blobs.error);
@@ -400,6 +407,42 @@ void test_deserializer() {
     }
     check(found_rts0, "RTS0 chunk found in the serialized blob");
     if (!found_rts0) return;
+
+    // An Xbox-built blob was hashed with the high byte set: give the tampered copy a valid DXBC hash, as the
+    // console serializer would. Checked first against the hash the PC serializer wrote.
+    uint32_t hash[4];
+    rt::d3d12_xs::dxbc_checksum(bytes, size, hash);
+    check(std::memcmp(hash, bytes + 4, sizeof(hash)) == 0, "dxbc_checksum matches the PC serializer's hash");
+    {
+        // 0..7 root-constant parameters (24 bytes each) step the hashed length through all eight 8-byte slots
+        // of the last MD5 block, covering both sides of the 56-byte tail boundary.
+        D3D12_ROOT_PARAMETER params[7] = {};
+        for (UINT i = 0; i < 7; ++i) {
+            params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            params[i].Constants.ShaderRegister = i;
+            params[i].Constants.Num32BitValues = 1;
+        }
+        bool all_match = true;
+        for (UINT n = 0; n <= 7; ++n) {
+            D3D12_ROOT_SIGNATURE_DESC sized = make_legacy_desc(0);
+            sized.NumParameters = n;
+            sized.pParameters = n ? params : nullptr;
+            Blobs sb;
+            if (FAILED(D3D12SerializeRootSignature(&sized, D3D_ROOT_SIGNATURE_VERSION_1_0, &sb.blob, &sb.error)) ||
+                !sb.blob) {
+                all_match = false;
+                continue;
+            }
+            const uint8_t* sbytes = static_cast<const uint8_t*>(sb.blob->GetBufferPointer());
+            const SIZE_T ssize = sb.blob->GetBufferSize();
+            uint32_t shash[4];
+            rt::d3d12_xs::dxbc_checksum(sbytes, ssize, shash);
+            if (std::memcmp(shash, sbytes + 4, sizeof(shash)) != 0) all_match = false;
+        }
+        check(all_match, "dxbc_checksum matches the PC serializer's hash for every tail length");
+    }
+    rt::d3d12_xs::dxbc_checksum(tampered.data(), tampered.size(), hash);
+    std::memcpy(tampered.data() + 4, hash, sizeof(hash));
 
     std::vector<uint8_t> cleared;
     const bool rewritten = rt::d3d12_xs::copy_rts0_blob_clear_xbox_flags(tampered.data(), tampered.size(), cleared);
@@ -445,6 +488,82 @@ void test_deserializer() {
         const D3D12_ROOT_SIGNATURE_DESC* d = shim_de->GetRootSignatureDesc();
         check(d->Flags == 0, "shim deserializer returns flags with the high byte cleared");
         shim_de->Release();
+    }
+
+    // Corrupted non-zero DXBC checksum: the helper must not forge a valid hash over a corrupted container.
+    {
+        std::vector<uint8_t> bad_hash = tampered;
+        bad_hash[4] ^= 0x01;
+        std::vector<uint8_t> out(1, 0xCC);
+        const bool rewrote = rt::d3d12_xs::copy_rts0_blob_clear_xbox_flags(bad_hash.data(), bad_hash.size(), out);
+        check(!rewrote && out.empty(), "blob helper refuses to rewrite and re-sign a corrupted DXBC checksum");
+
+        ID3D12RootSignatureDeserializer* host_bad = nullptr;
+        const HRESULT hr_host =
+            D3D12CreateRootSignatureDeserializer(bad_hash.data(), bad_hash.size(), IID_PPV_ARGS(&host_bad));
+        if (host_bad) host_bad->Release();
+        if (FAILED(hr_host)) {
+            ID3D12RootSignatureDeserializer* shim_bad = nullptr;
+            const HRESULT hr_shim = deserialize(bad_hash.data(), bad_hash.size(), IID_PPV_ARGS(&shim_bad));
+            check(FAILED(hr_shim) && !shim_bad,
+                  "shim deserializer rejects a corrupted DXBC checksum just as the host does");
+            if (shim_bad) shim_bad->Release();
+        } else {
+            std::printf("SKIP host-vs-shim corrupted checksum rejection (this host accepts bad checksums)\n");
+        }
+    }
+
+    // Trailing bytes past DXBC total_size (bytes 24..27): host rejects and the helper must not rewrite/rehash it.
+    {
+        std::vector<uint8_t> trailing = tampered;
+        trailing.resize(trailing.size() + 16, 0xAB);
+        std::vector<uint8_t> out(1, 0xCC);
+        const bool rewrote = rt::d3d12_xs::copy_rts0_blob_clear_xbox_flags(trailing.data(), trailing.size(), out);
+        check(!rewrote && out.empty(), "blob helper refuses a DXBC container with trailing bytes past total_size");
+
+        ID3D12RootSignatureDeserializer* host_trail = nullptr;
+        const HRESULT hr_host =
+            D3D12CreateRootSignatureDeserializer(trailing.data(), trailing.size(), IID_PPV_ARGS(&host_trail));
+        if (host_trail) host_trail->Release();
+        if (FAILED(hr_host)) {
+            ID3D12RootSignatureDeserializer* shim_trail = nullptr;
+            const HRESULT hr_shim = deserialize(trailing.data(), trailing.size(), IID_PPV_ARGS(&shim_trail));
+            check(FAILED(hr_shim) && !shim_trail,
+                  "shim deserializer rejects trailing bytes past total_size just as the host does");
+            if (shim_trail) shim_trail->Release();
+        } else {
+            std::printf("SKIP host-vs-shim trailing-bytes rejection (this host accepts trailing bytes)\n");
+        }
+    }
+
+    // Mismatched total_size header field (even if bytes 4..19 hold dxbc_checksum of the buffer length).
+    {
+        std::vector<uint8_t> bad_total = tampered;
+        uint32_t bogus_total = static_cast<uint32_t>(bad_total.size() + 4);
+        std::memcpy(bad_total.data() + 24, &bogus_total, sizeof(bogus_total));
+        uint32_t bad_total_hash[4];
+        rt::d3d12_xs::dxbc_checksum(bad_total.data(), bad_total.size(), bad_total_hash);
+        std::memcpy(bad_total.data() + 4, bad_total_hash, sizeof(bad_total_hash));
+        std::vector<uint8_t> out(1, 0xCC);
+        const bool rewrote = rt::d3d12_xs::copy_rts0_blob_clear_xbox_flags(bad_total.data(), bad_total.size(), out);
+        check(!rewrote && out.empty(), "blob helper refuses a DXBC container whose header total_size != size");
+    }
+
+    // All-zero DXBC checksum: accepted by host d3d12.dll, so the helper clears the Xbox high byte and keeps it zeroed.
+    {
+        std::vector<uint8_t> zero_hash = tampered;
+        std::memset(zero_hash.data() + 4, 0, 16);
+        std::vector<uint8_t> out;
+        const bool rewrote = rt::d3d12_xs::copy_rts0_blob_clear_xbox_flags(zero_hash.data(), zero_hash.size(), out);
+        constexpr uint8_t kZero[16] = {};
+        check(rewrote && out.size() == zero_hash.size() && std::memcmp(out.data() + 4, kZero, 16) == 0,
+              "blob helper rewrites an all-zero-checksum Xbox blob and keeps its zero checksum");
+
+        ID3D12RootSignatureDeserializer* shim_zero = nullptr;
+        const HRESULT hr_zero = deserialize(zero_hash.data(), zero_hash.size(), IID_PPV_ARGS(&shim_zero));
+        check(SUCCEEDED(hr_zero) && shim_zero && shim_zero->GetRootSignatureDesc()->Flags == 0,
+              "shim deserializer accepts an all-zero-checksum Xbox blob with the high byte cleared");
+        if (shim_zero) shim_zero->Release();
     }
 }
 
