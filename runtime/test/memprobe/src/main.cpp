@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -423,8 +424,10 @@ int parent_main(const Options& o) {
     const std::uint64_t s_req = o.required_window_gib * kGiB;
     const MemoryPlan plan = decide_memory_plan(rep, s_req);
     const std::string text = write_report(rep, all, device_name, s_req, plan);
-    std::FILE* f = std::fopen(o.out.c_str(), "wb");
-    if (!f || std::fwrite(text.data(), 1, text.size(), f) != text.size() || std::fclose(f) != 0) {
+    std::ofstream f(o.out, std::ios::binary | std::ios::trunc);
+    f.write(text.data(), static_cast<std::streamsize>(text.size()));
+    f.close();
+    if (!f) {
         std::fprintf(stderr, "rapport impossible à écrire : %s\n", o.out.c_str());
         return 4;
     }

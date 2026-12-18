@@ -24,7 +24,12 @@ int case_p08(const ChildArgs&, VkContext* vk, CaseOutput& out) {
     vk->vk.vkGetPhysicalDeviceExternalBufferProperties(vk->physical, &info, &props);
     const VkExternalMemoryFeatureFlags features = props.externalMemoryProperties.externalMemoryFeatures;
     out.values.field("external_memory_features", static_cast<std::uint32_t>(features)).field("aliased", c.sparse_residency_aliased);
-    out.check("importable", (features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0);
+    const bool importable = (features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
+    out.check("importable", importable);
+    if (!importable) {
+        out.note = "sparse + host import non supporté par le driver (IMPORTABLE_BIT absent)";
+        return exit_unsupported;
+    }
 
     VkExternalMemoryBufferCreateInfo ebci{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
     ebci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
