@@ -15,12 +15,31 @@ renderer. You bring the game. ReCity brings the toolchain.
 ![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
 ![Status: pre-boot](https://img.shields.io/badge/status-pre--boot-orange)
 
-[Quick start](#-quick-start) · [Where we are](#-where-we-are) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) ·
+[Play it today](#-play-it-today-recity) · [Quick start](#-quick-start) · [Where we are](#-where-we-are) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) ·
 [Building in depth](docs/BUILDING.md) · [Contribute](#-join-in)
 
 </div>
 
 ---
+
+## 🎮 Play it today: ReCity
+
+The recompilation below does not boot yet. To play now, use **[ReCity](https://github.com/pixl27/recity)**, our
+fork of [LarpCity (`larp`)](https://github.com/larpcity/larp) that runs your own copy of the Xbox Series build on
+Windows. It is built for **frame generation that feels right on a mid-range PC**:
+
+- DLSS and XeSS frame generation on RTX 20/30 cards (2x to 4x, *Auto* picks the multiplier), FSR on any card.
+- Frame pacing fixed with VSync off: 84-87 % of frame gaps within 3 ms of the ideal.
+- Lower frame-generation latency: ~122 ms → ~105 ms (*Reduced*, default) → ~97 ms (*Minimal*), controller to
+  screen, XeSS 3x.
+- Reflex 2 Frame Warp without the smeared edge strip; rain that falls and keeps its streaks under DLSS.
+- A launcher (`ReCity.exe`) that sets the game up, tracks sessions and screenshots, and updates itself.
+
+Measured on a Ryzen 5 5500, RTX 3060 Ti (8 GB), 16 GB RAM, 1080p 100 Hz: roughly 20-25 fps walking around the city,
+about 60-85 frames shown with frame generation. Details in [ReCity's README](https://github.com/pixl27/recity#tested-on).
+
+**[Download the latest release](https://github.com/pixl27/recity/releases/latest)** (mirror:
+[git.gtahub.st](https://git.gtahub.st/pixl27/recity/releases)). No game files are included: you need your own copy.
 
 ## 🌆 The idea
 
@@ -72,7 +91,7 @@ This table includes the upstream Leonida work merged on 2026-11-24 (Leonida `2d5
 | 🖥️ Xbox D3D12 → Vulkan | ![partial](https://img.shields.io/badge/-in%20progress-orange) | resources, root signatures, pipelines and draws run on Vulkan; `PresentX` wired; console list tail and descriptor-table records still open |
 | 🌐 Ray tracing (BVH) | ![partial](https://img.shields.io/badge/-in%20progress-orange) | BLAS/TLAS built on the GPU in the console's BVH4 layout; serialization not done |
 | 🧩 Mods | ![partial](https://img.shields.io/badge/-early-yellow) | `Mods.bat` manager, archetype swaps and first-person camera loaded; they take effect once the game's lookup is hooked |
-| 🎮 Playable | ![no](https://img.shields.io/badge/-not%20yet-red) | — |
+| 🎮 Playable | ![no](https://img.shields.io/badge/-not%20yet-red) | not through this recompilation; [ReCity](#-play-it-today-recity) plays today |
 
 The full breakdown, with the evidence behind every line, lives in [ROADMAP.md](ROADMAP.md). To measure the state of
 your own checkout, run `python -I tools/progress_dashboard.py --out <folder outside the repo>`
