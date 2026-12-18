@@ -117,6 +117,7 @@ bool VkContext::init(std::uint32_t gpu_index, std::string& error) {
     caps.sparse_residency_buffer = f2.features.sparseResidencyBuffer == VK_TRUE;
     caps.sparse_residency_aliased = f2.features.sparseResidencyAliased == VK_TRUE;
     caps.residency_non_resident_strict = properties.sparseProperties.residencyNonResidentStrict == VK_TRUE;
+    caps.timeline_semaphore = f12.timelineSemaphore == VK_TRUE;
     caps.max_buffer_size = m4.maxBufferSize;
     caps.sparse_address_space_size = properties.limits.sparseAddressSpaceSize;
     caps.max_memory_allocation_size = m3.maxMemoryAllocationSize;

@@ -54,6 +54,7 @@ struct Capabilities {
     VkDeviceSize min_imported_host_pointer_alignment = 0;
     bool sparse_binding = false, sparse_residency_buffer = false, sparse_residency_aliased = false;
     bool residency_non_resident_strict = false;
+    bool timeline_semaphore = false;
     VkDeviceSize max_buffer_size = 0, sparse_address_space_size = 0, max_memory_allocation_size = 0;
     std::uint32_t max_memory_allocation_count = 0;
     bool queue_sparse = false;                       // la file retenue accepte vkQueueBindSparse
